@@ -12,7 +12,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo "== Packages"
 apt-get update -y
-apt-get install -y curl ca-certificates gnupg git openssl ufw nginx postgresql certbot python3-certbot-nginx
+apt-get install -y curl ca-certificates gnupg git openssl ufw nginx postgresql certbot python3-certbot-nginx fail2ban unattended-upgrades
 
 # The deploy files: next to this script, or downloaded from GitHub.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo /nonexistent)"
@@ -51,6 +51,13 @@ echo "== API service"
 install -m 644 "$HERE/app-api.service" /etc/systemd/system/app-api.service
 systemctl daemon-reload
 systemctl enable app-api
+
+echo "== Security headers snippet, daily database backup"
+install -d /etc/nginx/snippets
+install -m 644 "$HERE/nginx-security-headers.conf" /etc/nginx/snippets/security-headers.conf
+install -m 750 "$HERE/backup-db.sh" /usr/local/bin/db-backup
+echo '30 2 * * * root /usr/local/bin/db-backup >> /var/log/db-backup.log 2>&1' > /etc/cron.d/db-backup
+systemctl enable --now fail2ban
 
 echo "== nginx"
 sed "s/__DOMAIN__/$DOMAIN/g" "$HERE/nginx.conf" > /etc/nginx/sites-available/app
