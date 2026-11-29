@@ -22,8 +22,15 @@ install -m 644 "$HERE/nginx-security-headers.conf" /etc/nginx/snippets/security-
 if grep -q "snippets/security-headers.conf" "$FILE"; then
   echo "already included in $FILE, nothing to change"
 else
-  BAK="$FILE.bak.$(date +%Y%m%d%H%M%S)"
+  # The copy must NOT stay in /etc/nginx/sites-enabled: nginx reads every file there, so the copy would be a second
+  # (duplicate) server and the test would fail. It goes to /root/nginx-backups.
+  mkdir -p /root/nginx-backups
+  BAK="/root/nginx-backups/$SITE.$(date +%Y%m%d%H%M%S)"
   cp -a "$FILE" "$BAK"
+  # Clean up copies an earlier version of this script left inside sites-enabled.
+  for old in /etc/nginx/sites-enabled/*.bak.*; do
+    if [ -e "$old" ]; then mv "$old" /root/nginx-backups/; echo "moved $old out of sites-enabled"; fi
+  done
   # Remove the old one-by-one headers (now in the snippet), and include the snippet right after each Cache-Control line
   # (those are the website locations: /assets/ and /). The /api/ location has no Cache-Control line and stays as it is.
   sed -i -E '/^[[:space:]]*add_header[[:space:]]+(Strict-Transport-Security|X-Content-Type-Options|X-Frame-Options|Referrer-Policy)[[:space:]]/d' "$FILE"
