@@ -20,7 +20,8 @@ echo "== 1. Security headers"
 install -d /etc/nginx/snippets
 install -m 644 "$HERE/nginx-security-headers.conf" /etc/nginx/snippets/security-headers.conf
 if grep -q "snippets/security-headers.conf" "$FILE"; then
-  echo "already included in $FILE, nothing to change"
+  echo "already included in $FILE; the headers file was refreshed"
+  nginx -t && systemctl reload nginx
 else
   # The copy must NOT stay in /etc/nginx/sites-enabled: nginx reads every file there, so the copy would be a second
   # (duplicate) server and the test would fail. It goes to /root/nginx-backups.

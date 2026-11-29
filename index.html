@@ -27,19 +27,9 @@
         {"@type":"Organization","@id":"https://611truckos.com/#org","name":"6.11 TruckOS","url":"https://611truckos.com/","logo":"https://611truckos.com/assets/favicon.png"}
       ]}
     </script>
-    <!-- Apply the saved theme before the first paint so the page never flashes the wrong colours. Day mode is the default. -->
-    <script>
-      (function () {
-        var root = document.documentElement;
-        try {
-          var s = localStorage.getItem('611_theme_setting') || 'light';
-          var dark = s === 'dark' || (s === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-          root.classList.add(dark ? 'dark' : 'light');
-        } catch (e) {
-          root.classList.add('light');
-        }
-      })();
-    </script>
+    <!-- Apply the saved theme before the first paint so the page never flashes the wrong colours. Day mode is the default.
+         It is a file (not inline code) so the Content-Security-Policy needs no exception for inline scripts. -->
+    <script src="/theme-init.js"></script>
     <!-- Switzer (free, from Fontshare) is the font every visitor gets. ABC Diatype, TWK Lausanne, Saans and Strichpunkt Sans
          are licensed fonts: they are used first when they are installed on the device. -->
     <link rel="preconnect" href="https://api.fontshare.com">
