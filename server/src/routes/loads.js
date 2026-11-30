@@ -4,6 +4,7 @@ import { asyncHandler, parse, notFound, badRequest } from '../errors.js';
 import { requireRole } from '../middleware/auth.js';
 import { uuid, requiredText, nullableText } from '../validation.js';
 import { audit } from '../services/audit.js';
+import { buildMessage, loadDetails } from '../services/assistantActions.js';
 
 const SELECT = `
   SELECT l.*, d.name AS driver_name, t.truck_number
@@ -66,7 +67,7 @@ const COLUMNS = {
 };
 
 // /loads: the dispatcher and the owner write the loads and give them to drivers.
-export function loadRoutes({ db, authenticate, pusher }) {
+export function loadRoutes({ db, authenticate, pusher, mailer }) {
   const router = Router();
   router.use(authenticate, requireRole('COMPANY_ADMIN', 'DISPATCHER'));
 
@@ -93,15 +94,28 @@ export function loadRoutes({ db, authenticate, pusher }) {
   );
 
   // The driver's phone gets a reminder when a load is given to them, with a button to start the trip straight away.
-  const remind = async (loadId, driverId) => {
-    if (!pusher || !driverId) return;
+  // The driver also gets the full load details by email (the same message the assistant sends). Never includes money.
+  const remind = async (loadId, driverId, auth) => {
+    if (!driverId) return;
     const row = (
       await db.query(
-        `SELECT l.load_number, l.pickup_location, l.dropoff_location, d.user_id FROM loads l JOIN drivers d ON d.id = l.driver_id WHERE l.id = $1 AND d.id = $2`,
-        [loadId, driverId],
+        `SELECT l.load_number, l.pickup_location, l.dropoff_location, d.user_id, d.name AS driver_name, u.email
+           FROM loads l JOIN drivers d ON d.id = l.driver_id LEFT JOIN users u ON u.id = d.user_id
+          WHERE l.id = $1 AND d.id = $2 AND l.company_id = $3`,
+        [loadId, driverId, auth.companyId],
       )
     ).rows[0];
-    if (!row?.user_id) return;
+    if (!row) return;
+    if (row.email && mailer) {
+      try {
+        const load = await loadDetails(db, auth.companyId, loadId);
+        const msg = buildMessage('load', { driverName: row.driver_name, company: auth.user.company_name, load });
+        await mailer.send({ to: row.email, subject: msg.subject, text: msg.text });
+      } catch (err) {
+        console.error('[load-email] failed:', err.message);
+      }
+    }
+    if (!pusher || !row.user_id) return;
     const route = [row.pickup_location, row.dropoff_location].filter(Boolean).join(' → ');
     await pusher.send(db, row.user_id, {
       title: `New load #${row.load_number}`,
@@ -127,7 +141,7 @@ export function loadRoutes({ db, authenticate, pusher }) {
         return (await q.query(`${SELECT} WHERE l.id = $1`, [rows[0].id])).rows[0];
       });
       res.status(201).json({ load: toLoad(row) });
-      if (row.driver_id) remind(row.id, row.driver_id).catch(() => {});
+      if (row.driver_id) remind(row.id, row.driver_id, req.auth).catch(() => {});
     }),
   );
 
@@ -150,7 +164,7 @@ export function loadRoutes({ db, authenticate, pusher }) {
         return (await q.query(`${SELECT} WHERE l.id = $1`, [id])).rows[0];
       });
       res.json({ load: toLoad(row) });
-      if (row.driver_id && row.driver_id !== before?.driver_id) remind(row.id, row.driver_id).catch(() => {});
+      if (row.driver_id && row.driver_id !== before?.driver_id) remind(row.id, row.driver_id, req.auth).catch(() => {});
     }),
   );
 

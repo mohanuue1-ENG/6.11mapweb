@@ -235,3 +235,41 @@ test('a plan given by the platform owner carries its product, so a Both plan ope
   assert.equal(loads.status, 200, JSON.stringify(loads.body));
   await c.db.close();
 });
+
+test('a load given to a driver is emailed to them (details, no money), on create and on change', async () => {
+  const c = await createTestContext();
+  try {
+    const owner = await c.registerCompany('Mail Load Co');
+    const send = (method, path, body) => c.api()[method](V1 + path).set(bearer(owner)).send(body);
+    const truck = (await send('post', '/trucks', { truckNumber: 'E-1' })).body.truck;
+    const email = `dl-${crypto.randomBytes(3).toString('hex')}@example.test`;
+    const driver = (await send('post', '/drivers', { name: 'Mail Driver', login: { email, password: randomPassword() } })).body.driver;
+    const base = { loadNumber: 'EM-1', loadDate: '2026-12-05', broker: 'Mail Broker', pickupLocation: 'Waco, TX', pickupTime: '07:00', dropoffLocation: 'Tyler, TX', dropoffTime: '15:00', cashInCents: 777700 };
+    const waitMail = async (n) => { for (let i = 0; i < 40 && c.mail.filter((m) => m.to === email).length < n; i += 1) await new Promise((r) => setTimeout(r, 25)); };
+
+    // No driver yet: nothing is sent. Giving it to the driver sends the email.
+    const created = await send('post', '/loads', base);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(c.mail.filter((m) => m.to === email).length, 0);
+
+    const patched = await send('patch', `/loads/${created.body.load.id}`, { driverId: driver.id, truckId: truck.id });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body));
+    await waitMail(1);
+    const mine = c.mail.filter((m) => m.to === email);
+    assert.equal(mine.length, 1);
+    assert.match(mine[0].subject, /Load #EM-1: Waco, TX → Tyler, TX/);
+    for (const part of ['Mail Broker', 'Pickup: Waco, TX, 07:00', 'Dropoff: Tyler, TX, 15:00', 'Truck: E-1']) assert.ok(mine[0].text.includes(part), part);
+    assert.doesNotMatch(mine[0].text, /7777|cash|pay/i);
+
+    // Created already assigned: one more email. Other edits to the same load do not email again.
+    assert.equal((await send('post', '/loads', { ...base, loadNumber: 'EM-2', driverId: driver.id, truckId: truck.id })).status, 201);
+    await waitMail(2);
+    assert.equal(c.mail.filter((m) => m.to === email).length, 2);
+    await send('patch', `/loads/${created.body.load.id}`, { broker: 'Other Broker' });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(c.mail.filter((m) => m.to === email).length, 2);
+  } finally {
+    await c.db.close();
+  }
+});
