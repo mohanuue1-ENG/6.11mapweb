@@ -244,6 +244,15 @@ async function fleetRows(db, companyId) {
 }
 
 const compact = (s) => normalize(s).replace(/ /g, '');
+// "Cari" for "Cali": one wrong letter in a name of 4+ letters still finds the driver.
+const oneOff = (a, b) => {
+  if (a === b) return true;
+  if (a.length < 4 || b.length < 4 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i += 1;
+  if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1);
+  return a.length > b.length ? a.slice(i + 1) === b.slice(i) : b.slice(i + 1) === a.slice(i);
+};
 const digitsOnly = (s) => {
   const m = /^\D*0*(\d+)\D*$/.exec(String(s ?? ''));
   return m ? m[1] : null;
@@ -264,7 +273,7 @@ function findTrucks(rows, tokens, norm) {
     const name = normalize(r.driver_name);
     if (name) {
       const parts = name.split(' ').filter((p) => p.length >= 3);
-      if (padded.includes(` ${name} `) || (parts.length && parts.some((p) => tokens.includes(p)))) exact.add(r.id);
+      if (padded.includes(` ${name} `) || (parts.length && parts.some((p) => tokens.includes(p) || tokens.some((t) => oneOff(t, p))))) exact.add(r.id);
     }
     const dg = digitsOnly(r.truck_number);
     if (dg && tokens.some((t) => /^\d+$/.test(t) && String(Number(t)) === dg)) loose.add(r.id);
@@ -423,16 +432,17 @@ async function trackingAnswer({ db, auth, geocoder, actions, config }, tokens, n
   const forMe = tokens.includes('me') || tokens.includes('us');
   const verb = !forMe && countHits(tokens, norm, ['ask', 'tell', 'email', 'mail', 'message', 'notify', 'remind', 'text', 'send', 'forward', 'share', 'warn']) > 0;
   const loadWord = countHits(tokens, norm, ['load', 'loads']) > 0;
-  const wantsLoadSend = verb && loadWord;
-  const wantsLocation = verb && countHits(tokens, norm, ['location', 'gps']) > 0 && !wantsLoadSend;
-  const wantsCheckin = !wantsLoadSend && !wantsLocation && (countHits(tokens, norm, ['are you driving', 'check on', 'check in', 'not moving', 'no movement', 'still driving', 'is he driving', 'is she driving', 'ask if']) > 0 || (verb && countHits(tokens, norm, ['driving']) > 0));
-  if (actions && (wantsLoadSend || wantsLocation || wantsCheckin)) {
+  const wantsAssign = !forMe && loadWord && countHits(tokens, norm, ['assign*', 'give', 'dispatch', 'allocate']) > 0;
+  const wantsLoadSend = verb && loadWord && !wantsAssign;
+  const wantsLocation = verb && countHits(tokens, norm, ['location', 'gps']) > 0 && !wantsLoadSend && !wantsAssign;
+  const wantsCheckin = !wantsAssign && !wantsLoadSend && !wantsLocation && (countHits(tokens, norm, ['are you driving', 'check on', 'check in', 'not moving', 'no movement', 'still driving', 'is he driving', 'is she driving', 'ask if']) > 0 || (verb && countHits(tokens, norm, ['driving']) > 0));
+  if (actions && (wantsAssign || wantsLoadSend || wantsLocation || wantsCheckin)) {
     const actLink = { to: '/company/drivers', so: 'Open Drivers', en: 'Open Drivers' };
     if (mentioned.length > 1) return { reply: `I found ${mentioned.length} matches: ${list(mentioned)}. Please name one truck or driver.`, link: actLink };
-    let kind = wantsLoadSend ? 'load' : wantsLocation ? 'location' : 'checkin';
+    let kind = wantsAssign ? 'assign' : wantsLoadSend ? 'load' : wantsLocation ? 'location' : 'checkin';
     let who = mentioned[0] ?? null;
     let load = null;
-    if (kind === 'load') {
+    if (kind === 'load' || kind === 'assign') {
       if (!loadovaOn(auth, config)) return { reply: 'Your plan does not include Loads (Loadova).', link: null };
       const { rows: lr } = await db.query(
         `SELECT l.id, l.load_number, l.status, l.driver_id, d.name AS driver_name, d.user_id AS driver_user_id, u.email AS driver_email
@@ -445,8 +455,24 @@ async function trackingAnswer({ db, auth, geocoder, actions, config }, tokens, n
         const n = normalize(l.load_number);
         return n && (padded.includes(` ${n} `) || tokens.includes(compact(l.load_number)));
       });
-      if (!load && who?.driver_id) load = lr.find((l) => l.driver_id === who.driver_id && l.status !== 'delivered');
+      if (!load && kind === 'load' && who?.driver_id) load = lr.find((l) => l.driver_id === who.driver_id && l.status !== 'delivered');
       if (!load) return { reply: 'Which load? Say the load number, for example: "send load 1234 to Hodan".', link: { to: '/company/loads', so: 'Open Loads', en: 'Open Loads' } };
+      if (kind === 'assign') {
+        const loadsLink = { to: '/company/loads', so: 'Open Loads', en: 'Open Loads' };
+        if (who && !who.driver_id) return { reply: `${who.truck_number} has no driver assigned.`, link: actLink };
+        if (!who?.driver_id) return { reply: 'Which driver? For example: "assign load 1234 to Hodan" (or name the truck).', link: loadsLink };
+        if (!who.driver_user_id) return { reply: `${who.driver_name} has no app login, so I cannot send them a load.`, link: actLink };
+        if (load.status !== 'assigned') return { reply: `Load #${load.load_number} is already ${load.status.replace('_', ' ')}. Open Loads to change it.`, link: loadsLink };
+        if (load.driver_id === who.driver_id) return { reply: `Load #${load.load_number} is already assigned to ${who.driver_name}. To send them the details again, say "send load ${load.load_number} to ${who.driver_name}".`, link: loadsLink };
+        const was = load.driver_name ? ` It is now assigned to ${load.driver_name}; this will move it.` : '';
+        const id = actions.propose(auth, 'assign', { driverId: who.driver_id, truckId: who.id, truckNumber: who.truck_number, loadId: load.id });
+        return {
+          reply: `I can assign load **#${load.load_number}** to **${who.driver_name}** (truck ${who.truck_number}) and email and notify them the full details.${was}
+Do it?`,
+          action: { id, label: 'Assign and send', button: 'Assign & send' },
+          link: null,
+        };
+      }
       if (!load.driver_id) return { reply: `Load #${load.load_number} has no driver yet. Assign a driver first.`, link: { to: '/company/loads', so: 'Open Loads', en: 'Open Loads' } };
       who = { driver_id: load.driver_id, driver_name: load.driver_name, driver_user_id: load.driver_user_id, driver_email: load.driver_email, truck_number: null };
     } else if (!who) {

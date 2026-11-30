@@ -120,22 +120,36 @@ export function createActions({ db, mailer, pusher }) {
       const driver = await driverOf(db, auth.companyId, p.payload.driverId);
       if (!driver) throw notFound('That driver is no longer available.');
 
+      // "Assign": give the load to the driver (and the truck they drive), then send them the load like a normal 'load' message.
+      let assigned = false;
+      let kind = p.kind;
+      if (kind === 'assign') {
+        const current = await loadDetails(db, auth.companyId, p.payload.loadId);
+        if (!current) throw notFound('That load no longer exists.');
+        if (current.status !== 'assigned') throw new HttpError(409, 'CONFLICT', `Load #${current.load_number} is already ${current.status.replace('_', ' ')}, so it cannot be given to another driver here.`);
+        const truck = p.payload.truckId ? (await db.query('SELECT 1 FROM trucks WHERE id = $1 AND company_id = $2', [p.payload.truckId, auth.companyId])).rows[0] : null;
+        await db.query(`UPDATE loads SET driver_id = $1, truck_id = $2, updated_at = now() WHERE id = $3 AND company_id = $4`, [driver.id, truck ? p.payload.truckId : current.truck_id, current.id, auth.companyId]);
+        await audit(db, { companyId: auth.companyId, actorUserId: auth.userId, action: 'LOAD_ASSIGNED', details: { loadId: current.id, loadNumber: current.load_number, driverId: driver.id, by: 'assistant' }, ip });
+        assigned = true;
+        kind = 'load';
+      }
+
       const data = { driverName: driver.name, company: auth.user.company_name, truckNumber: p.payload.truckNumber, minutes: p.payload.minutes };
-      if (p.kind === 'load') {
+      if (kind === 'load') {
         data.load = await loadDetails(db, auth.companyId, p.payload.loadId);
         if (!data.load) throw notFound('That load no longer exists.');
       }
-      const msg = buildMessage(p.kind, data);
+      const msg = buildMessage(kind, data);
 
       let emailSent = false;
       if (driver.email) emailSent = (await mailer.send({ to: driver.email, subject: msg.subject, text: msg.text })).sent;
-      const push = driver.user_id ? await pusher.send(db, driver.user_id, { title: msg.pushTitle, body: msg.pushBody, data: { type: 'message', kind: p.kind } }) : { sent: 0 };
+      const push = driver.user_id ? await pusher.send(db, driver.user_id, { title: msg.pushTitle, body: msg.pushBody, data: { type: assigned ? 'load' : 'message', kind, ...(assigned ? { loadId: p.payload.loadId, category: 'load' } : {}) } }) : { sent: 0 };
 
       recent.push(Date.now());
       sent.set(auth.userId, recent);
-      await audit(db, { companyId: auth.companyId, actorUserId: auth.userId, action: 'ASSISTANT_DRIVER_MESSAGE', details: { kind: p.kind, driverId: driver.id, emailSent, pushSent: push.sent }, ip });
+      await audit(db, { companyId: auth.companyId, actorUserId: auth.userId, action: 'ASSISTANT_DRIVER_MESSAGE', details: { kind: p.kind, driverId: driver.id, emailSent, pushSent: push.sent, assigned }, ip });
 
-      return { emailSent, emailTo: emailSent ? maskEmail(driver.email) : null, pushSent: push.sent, driverName: driver.name };
+      return { emailSent, emailTo: emailSent ? maskEmail(driver.email) : null, pushSent: push.sent, driverName: driver.name, assigned, loadNumber: data.load?.load_number ?? null };
     },
   };
 }

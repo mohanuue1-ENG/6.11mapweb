@@ -62,6 +62,11 @@ export function loadConfig(env = process.env) {
     // New companies join by request and approval. Instant self-registration is off unless this is set.
     // A company creates its own account at once; the dashboard opens when it pays (set REQUIRE_SUBSCRIPTION=false only for tests).
     allowSelfRegistration: env.ALLOW_SELF_REGISTRATION !== 'false',
+    // The system asks a driver "Are you driving?" by itself (services/driverWatch.js). On in production; AUTO_DRIVER_CHECKINS=false switches it off.
+    // A short report by email to the owner and dispatchers when a trip ends (services/tripEmail.js). On in production; TRIP_END_EMAILS=false switches it off.
+    tripEndEmails: env.TRIP_END_EMAILS === undefined ? undefined : env.TRIP_END_EMAILS === 'true',
+    autoDriverCheckins: env.AUTO_DRIVER_CHECKINS === undefined ? undefined : env.AUTO_DRIVER_CHECKINS === 'true',
+    driverCheckinIdleMinutes: int(env.DRIVER_CHECKIN_IDLE_MINUTES, 30),
     pushNotifications: env.PUSH_NOTIFICATIONS === undefined ? undefined : env.PUSH_NOTIFICATIONS === 'true',
     maxFailedLogins: int(env.MAX_FAILED_LOGINS, 10),
     maxFailedPayments: int(env.MAX_FAILED_PAYMENTS, 10),

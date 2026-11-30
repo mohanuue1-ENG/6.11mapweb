@@ -246,3 +246,47 @@ test('actions: send a load to its driver (no money in it), and questions to the 
   const root = await ctx.createSuperAdmin();
   assert.equal((await as(root).post('/assistant/confirm', { actionId: p.action.id })).status, 403);
 });
+
+test('actions: assign a load to a driver from the chat, then send it', async () => {
+  const mk = (n) => as(a).post('/loads', { loadNumber: n, loadDate: '2026-12-02', broker: 'Zed Brokers', pickupLocation: 'Austin, TX', pickupTime: '08:00', dropoffLocation: 'El Paso, TX', dropoffTime: '18:00', cashInCents: 99900 });
+  assert.equal((await mk('LD-900')).status, 201);
+
+  const p = await ask(a, 'assign load LD-900 to Hodan');
+  assert.ok(p.action?.id, JSON.stringify(p));
+  assert.equal(p.action.button, 'Assign & send');
+  assert.match(p.reply, /assign load \*\*#LD-900\*\* to \*\*Hodan Ali\*\* \(truck T-05\)/);
+  // Nothing has changed yet.
+  const before = (await ctx.db.query(`SELECT driver_id, truck_id FROM loads WHERE load_number = 'LD-900'`)).rows[0];
+  assert.equal(before.driver_id, null);
+
+  const mailBefore = ctx.mail.length;
+  const done = await as(a).post('/assistant/confirm', { actionId: p.action.id });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.assigned, true);
+  assert.equal(done.body.loadNumber, 'LD-900');
+  const after = (await ctx.db.query(`SELECT driver_id, truck_id, status FROM loads WHERE load_number = 'LD-900'`)).rows[0];
+  assert.equal(after.driver_id, driverA.id);
+  assert.equal(after.truck_id, truckA.id);
+  assert.equal(after.status, 'assigned');
+  assert.equal(ctx.mail.length, mailBefore + 1);
+  assert.match(ctx.mail.at(-1).subject, /Load #LD-900: Austin, TX → El Paso, TX/);
+  assert.doesNotMatch(ctx.mail.at(-1).text, /999|cash|pay/i);
+  assert.equal((await ctx.db.query(`SELECT 1 FROM audit_logs WHERE action = 'LOAD_ASSIGNED' AND company_id = $1`, [a.companyId])).rows.length, 1);
+
+  // Already there: no proposal. Missing pieces: a question. A picked-up load cannot be moved by the chat.
+  assert.match((await ask(a, 'assign load LD-900 to Hodan')).reply, /already assigned to Hodan Ali/);
+  assert.match((await ask(a, 'assign load LD-900')).reply, /Which driver/);
+  assert.match((await ask(a, 'assign a load to Hodan')).reply, /Which load/);
+  await ctx.db.query(`UPDATE loads SET status = 'picked_up' WHERE load_number = 'LD-900'`);
+  assert.match((await ask(a, 'assign load LD-900 to truck 6')).reply, /no driver assigned/);
+  assert.match((await ask(a, 'assign load LD-900 to Hodan')).reply, /already picked up/);
+
+  // Another company cannot assign this company's load or driver.
+  assert.equal((await ask(b, 'assign load LD-900 to Hodan')).action, undefined);
+  assert.equal((await as(b).post('/assistant/confirm', { actionId: p.action.id })).status, 404);
+});
+
+test('a name with one wrong letter still finds the driver', async () => {
+  assert.match((await ask(a, 'where is Hodin')).reply, /T-05/);
+  assert.match((await ask(a, 'ask Hodin to turn on location')).reply, /Hodan Ali/);
+});

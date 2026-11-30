@@ -7,6 +7,7 @@ import { resolveDriver } from '../services/gps.js';
 import { TRIP_SELECT, toTrip, validateFix, recordFix, loadRoute, distanceOf, downsample, loadStops } from '../services/trips.js';
 import { notify } from '../services/notifications.js';
 import { audit } from '../services/audit.js';
+import { emailTripReport } from '../services/tripEmail.js';
 
 const miles = (m) => (m / 1609.344).toFixed(1);
 const isoDate = z.string().datetime({ offset: true });
@@ -22,7 +23,7 @@ const listQuery = z.object({
 });
 
 // /trips — drivers start and end their own trips; admins read their company's.
-export function tripRoutes({ db, config, authenticate, events }) {
+export function tripRoutes({ db, config, authenticate, events, mailer, geocoder }) {
   const router = Router();
   router.use(authenticate);
 
@@ -161,6 +162,10 @@ export function tripRoutes({ db, config, authenticate, events }) {
         },
       });
       res.json({ trip: toTrip(row) });
+      // The owner and dispatchers get a report by email. After the answer, and it can never fail the driver's request.
+      if (config.tripEndEmails ?? config.isProduction) {
+        emailTripReport({ db, mailer, geocoder, companyId, trip: row, companyName: req.auth.user.company_name }).catch((err) => console.error('[trip-email] failed:', err.message));
+      }
     }),
   );
 

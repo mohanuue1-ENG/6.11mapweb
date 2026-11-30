@@ -61,6 +61,8 @@ export function createApp({ db, config, mailer = createMailer(config), payments 
   // real-time layer (Socket.IO) forwards them to the right company room.
   const events = new EventEmitter();
   app.locals.events = events;
+  app.locals.mailer = mailer;
+  app.locals.pusher = pusher;
   const deps = { db, config, authenticate, events, mailer, payments, pusher, geocoder, googleVerify };
 
   // The fleet's data is for companies that have paid for a plan (and for the platform itself). Until then the account can

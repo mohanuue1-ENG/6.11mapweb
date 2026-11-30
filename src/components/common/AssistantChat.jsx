@@ -90,7 +90,7 @@ export default function AssistantChat() {
       } else {
         const parts = [r.emailSent ? `an email to ${r.emailTo}` : null, r.pushSent ? 'a notification to their phone' : null].filter(Boolean);
         const text = parts.length
-          ? `Sent ${parts.join(' and ')} for ${r.driverName}.`
+          ? `${r.assigned ? `Load #${r.loadNumber} is now assigned to ${r.driverName}. ` : ''}Sent ${parts.join(' and ')} for ${r.driverName}.`
           : `Nothing could be delivered to ${r.driverName}: email is not set up and the phone has no notifications on. Please call them.`;
         setMessages((m) => [...m, { from: 'bot', text }]);
       }
@@ -165,7 +165,7 @@ export default function AssistantChat() {
                         disabled={m.action.state !== 'ready'}
                         className="h-8 px-3 rounded-lg bg-brand-green text-[#052E16] text-xs font-semibold disabled:opacity-60"
                       >
-                        {m.action.state === 'working' ? 'Sending…' : 'Send'}
+                        {m.action.state === 'working' ? 'Working…' : m.action.button || 'Send'}
                       </button>
                       <button
                         type="button"
