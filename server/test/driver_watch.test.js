@@ -88,7 +88,10 @@ test('no location for a long time also counts, and a moving or just-arrived truc
   await reset();
   await makeLoad('picked_up');
   await current(45); // last fix 45 minutes ago
+  const mailBefore = ctx.mail.length;
   assert.equal((await run()).at(0)?.reason, 'no_signal');
+  assert.equal(ctx.mail.length, mailBefore + 1);
+  assert.match(ctx.mail.at(-1).subject, /turn on your location/i);
 
   await reset();
   for (const m of [50, 40, 30, 20, 10, 1]) await point(m, { lat: 32.7767 + (50 - m) * 0.003, speed: 25 }); // driving

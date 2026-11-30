@@ -58,7 +58,8 @@ export async function runDriverWatch({ db, config, mailer, pusher, now = Date.no
       minutes = stop.durationSeconds / 60;
     }
 
-    const msg = buildMessage('checkin', { driverName: c.name, company: c.company_name, truckNumber: c.truck_number, minutes });
+    // No location at all: ask the driver to turn location on. Standing still: ask "Are you driving?".
+    const msg = buildMessage(reason === 'no_signal' ? 'location' : 'checkin', { driverName: c.name, company: c.company_name, truckNumber: c.truck_number, minutes });
     let emailSent = false;
     if (c.email) emailSent = (await mailer.send({ to: c.email, subject: msg.subject, text: msg.text })).sent;
     const push = await pusher.send(db, c.user_id, { title: msg.pushTitle, body: msg.pushBody, data: { type: 'message', kind: 'checkin' } });
@@ -67,7 +68,7 @@ export async function runDriverWatch({ db, config, mailer, pusher, now = Date.no
     await notify(db, {
       companyId: c.company_id,
       type: 'DRIVER_CHECKIN',
-      title: `Asked ${c.name}: "Are you driving?"`,
+      title: reason === 'no_signal' ? `Asked ${c.name} to turn on location` : `Asked ${c.name}: "Are you driving?"`,
       message: `Truck #${c.truck_number} ${reason === 'stopped' ? `has not moved for ${Math.round(minutes)} minutes` : `has sent no location for ${Math.round(minutes)} minutes`} while a load is on the road. ${emailSent || push.sent ? 'The driver was emailed and notified.' : 'The driver could not be reached by email or notification: please call them.'}`,
       severity: 'warning',
     });
