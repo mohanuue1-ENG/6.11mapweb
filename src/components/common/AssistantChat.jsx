@@ -70,7 +70,7 @@ export default function AssistantChat() {
       setMessages((m) => [...m, { from: 'bot', text: r.reply, link: r.link }]);
       setSuggestions(r.suggestions || []);
     } catch (err) {
-      setMessages((m) => [...m, { from: 'bot', text: errorMessage(err, 'Something went wrong. Please try again. / Wax baa khaldamay, mar kale isku day.') }]);
+      setMessages((m) => [...m, { from: 'bot', text: errorMessage(err, 'Something went wrong. Please try again.') }]);
     } finally {
       setBusy(false);
     }
@@ -103,7 +103,7 @@ export default function AssistantChat() {
           <header className="flex items-center gap-2 px-4 py-3 border-b border-line">
             <Bot className="w-5 h-5 text-brand-green" aria-hidden="true" />
             <div className="flex-1 min-w-0">
-              <p className="font-semibold leading-tight">Caawiye · Assistant</p>
+              <p className="font-semibold leading-tight">Assistant</p>
               <p className="text-xs text-mute">Dashboard help &amp; truck tracking</p>
             </div>
             <button type="button" onClick={() => setOpen(false)} aria-label="Close assistant" className="h-8 w-8 rounded-lg hover:bg-line/50 flex items-center justify-center">
@@ -114,9 +114,15 @@ export default function AssistantChat() {
           <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 text-sm" aria-live="polite">
             {messages.length === 0 && (
               <p className="text-mute">
-                Salaan! Weydii: <em>"gaari 5 xagee yaal?"</em>, <em>"sidee darawal ugu daraa?"</em>
+                Hi! Ask me, for example:
                 <br />
-                Hi! Ask: <em>"where is truck 5?"</em>, <em>"how do I add a truck?"</em>
+                <em>"where is truck 5?"</em>
+                <br />
+                <em>"where did Hodan go today?"</em>
+                <br />
+                <em>"make a report for the last 7 days"</em>
+                <br />
+                <em>"how do I add a truck?"</em>
               </p>
             )}
             {messages.map((m, i) => (
@@ -165,7 +171,7 @@ export default function AssistantChat() {
               value={text}
               onChange={(e) => setText(e.target.value)}
               maxLength={300}
-              placeholder="Weydii / Ask…"
+              placeholder="Ask a question…"
               aria-label="Your question"
               className="flex-1 h-10 rounded-lg border border-line bg-transparent px-3 text-sm"
             />

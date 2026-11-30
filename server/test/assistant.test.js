@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { createTestContext, bearer, randomPassword } from './helpers.js';
 import { normalize, detectLang } from '../src/services/assistant.js';
 
-let ctx, a, b, driverSession;
+let ctx, a, b, driverSession, truckA, driverA;
 const V1 = '/api/v1';
 const as = (session) => ({
   get: (path) => ctx.api().get(V1 + path).set(bearer(session)),
@@ -26,6 +26,8 @@ before(async () => {
   const email = `ast-${crypto.randomBytes(3).toString('hex')}@example.test`;
   const password = randomPassword();
   const driver = (await as(a).post('/drivers', { name: 'Hodan Ali', login: { email, password } })).body.driver;
+  truckA = truck;
+  driverA = driver;
   await as(a).post('/assignments', { driverId: driver.id, truckId: truck.id });
   await ctx.db.query(`UPDATE driver_truck_assignments SET start_at = now() - interval '1 hour' WHERE driver_id = $1`, [driver.id]);
   const login = await ctx.api().post(`${V1}/auth/login`).set('X-Client-Type', 'mobile').send({ email, password });
@@ -36,6 +38,16 @@ before(async () => {
     locations: [{ eventId: crypto.randomUUID(), latitude: 32.7767, longitude: -96.797, gpsTimestamp: new Date(Date.now() - 30000).toISOString(), accuracyMeters: 8, speedMps: 20, headingDegrees: 90 }],
   });
   assert.equal(up.status, 200, JSON.stringify(up.body));
+  // Two finished trips in the last 2 days (45 and 20 miles).
+  for (const [hoursAgo, meters, secs] of [[5, 72420, 5400], [30, 32187, 2400]]) {
+    await ctx.db.query(
+      `INSERT INTO trips (company_id, driver_id, truck_id, status, start_latitude, start_longitude, start_gps_timestamp, started_at,
+                          end_latitude, end_longitude, end_gps_timestamp, ended_at, duration_seconds, distance_meters)
+       VALUES ($1, $2, $3, 'COMPLETED', 32.7767, -96.797, now() - ($4 || ' hours')::interval, now() - ($4 || ' hours')::interval,
+               29.7604, -95.3698, now(), now(), $5, $6)`,
+      [a.companyId, driverA.id, truckA.id, String(hoursAgo), secs, meters],
+    );
+  }
 });
 after(async () => {
   await ctx.db.close();
@@ -62,10 +74,10 @@ test('tracking: where is a truck (English and Somali), found by number, plate or
   assert.match(en.reply, /45 mph/);
   assert.equal(en.link.to, '/company/live-tracking');
 
-  const so = await ask(a, 'gaari 5 xagee yaal?');
-  assert.match(so.reply, /T-05/);
-  assert.match(so.reply, /wuu socdaa/);
-  assert.match(so.reply, /Xawaaraha/);
+  const reply2 = await ask(a, 'gaari 5 xagee yaal?');
+  assert.match(reply2.reply, /T-05/);
+  assert.match(reply2.reply, /is moving/);
+  assert.match(reply2.reply, /Speed:/);
 
   assert.match((await ask(a, 'abc1234')).reply, /T-05/);
   assert.match((await ask(a, 'xagee yahay Hodan?')).reply, /T-05/);
@@ -78,8 +90,7 @@ test('tracking: fleet summary and lists', async () => {
   assert.match(sum.reply, /Moving: 1/);
   assert.match(sum.reply, /No data yet: 1/);
 
-  const so = await ask(a, 'immisa gaari ayaa jira?');
-  assert.match(so.reply, /Gaadiidkaaga: 2/);
+  assert.match((await ask(a, 'immisa gaari ayaa jira?')).reply, /Your fleet: 2 trucks/);
 
   assert.match((await ask(a, 'which trucks are moving')).reply, /Moving: 1\. T-05/);
   assert.match((await ask(a, 'which trucks are offline')).reply, /No trucks offline/);
@@ -93,17 +104,17 @@ test('tracking never shows another company\'s trucks', async () => {
   assert.doesNotMatch((await ask(b, 'xagee yahay Hodan?')).reply, /T-05/);
 });
 
-test('help: how-to answers with a link, in both languages', async () => {
+test('help: how-to answers with a link', async () => {
   const addTruck = await ask(a, 'how do I add a truck?');
   assert.match(addTruck.reply, /Add truck/);
   assert.equal(addTruck.link.to, '/company/trucks');
 
-  const addDriver = await ask(a, 'sidee darawal ugu daraa?');
+  const addDriver = await ask(a, 'how do I add a driver?');
   assert.match(addDriver.reply, /Add driver/);
   assert.equal(addDriver.link.to, '/company/drivers');
 
   assert.equal((await ask(a, 'how do I assign a driver to a truck')).link.to, '/company/trucks');
-  assert.match((await ask(a, 'sidee load u sameeyaa')).reply, /New load/);
+  assert.match((await ask(a, 'how do I create a load')).reply, /New load/);
   assert.match((await ask(a, 'how do I change my password')).reply, /Change password/);
 });
 
@@ -113,7 +124,7 @@ test('super admin gets admin help, no tracking, and greetings and unknown questi
   assert.equal(res.link.to, '/superadmin/companies');
   assert.doesNotMatch((await ask(admin, 'where is truck 5?')).reply, /T-05/);
   assert.match((await ask(a, 'hello')).reply, /Hello/);
-  assert.match((await ask(a, 'salaan')).reply, /Salaan/);
+  assert.match((await ask(a, 'salaan')).reply, /Hello/);
   const unknown = await ask(a, 'qwerty zxcv');
   assert.ok(unknown.suggestions.length > 0);
 });
@@ -128,4 +139,34 @@ test('the assistant is rate limited', async () => {
   } finally {
     await small.db.close();
   }
+});
+
+test('jobs: where did a truck or driver go, and make a report', async () => {
+  const route = await ask(a, 'where did Hodan go in the last 7 days?');
+  assert.match(route.reply, /T-05/);
+  assert.match(route.reply, /2 trips, 65.0 mi in total/);
+  assert.match(route.reply, /32\.7767, -96\.7970 → 29\.7604, -95\.3698/);
+  assert.equal(route.link.to, '/company/gps-history');
+
+  const today = await ask(a, 'where did truck 5 go today?');
+  assert.match(today.reply, /last 24 hours: 1 trip, 45\.0 mi/);
+  assert.match((await ask(a, 'where did T-06 go yesterday')).reply, /no trips were recorded/);
+  assert.match((await ask(a, 'where did it go?')).reply, /Which truck or driver/);
+
+  const one = await ask(a, 'make a report for truck 5 this week');
+  assert.match(one.reply, /Trips: 2/);
+  assert.match(one.reply, /Distance: 65.0 mi/);
+  assert.match(one.reply, /Driving time: 2 h 10 min/);
+  assert.match(one.reply, /Drivers: Hodan Ali/);
+  assert.equal(one.link.to, '/company/reports');
+
+  const fleet = await ask(a, 'make a report');
+  assert.match(fleet.reply, /Report for your fleet, the last 7 days/);
+  assert.match(fleet.reply, /Trips: 2/);
+  assert.match(fleet.reply, /• T-05: 65.0 mi, 2 trips/);
+
+  // Another company sees none of it.
+  const other = await ask(b, 'make a report');
+  assert.match(other.reply, /Trips: 0/);
+  assert.doesNotMatch((await ask(b, 'where did Hodan go?')).reply, /T-05/);
 });

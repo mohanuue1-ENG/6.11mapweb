@@ -6,7 +6,7 @@
 //
 // Safety: every query is limited to req.auth.companyId (the session's company, never something the user typed).
 // The text the user types is only compared with words; it is never put into SQL.
-// It answers in Somali when the message looks Somali, otherwise in English.
+// It always answers in English.
 import { productsOf } from './plans.js';
 
 const OFFLINE_AFTER_MS = 15 * 60 * 1000;
@@ -300,6 +300,105 @@ async function describeTruck(r, lang, geocoder) {
     : `${head}\nLocation: ${where}\nSpeed: ${mph} mph (${kmh} km/h)\nLast update: ${ago(r.ageMs, lang)}`;
 }
 
+// ---------------------------------------------------------------- routes and reports
+const HOUR = 3600000;
+const DAY = 24 * HOUR;
+const MI = 1609.344;
+const stamp = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+const miles = (m) => `${(Number(m || 0) / MI).toFixed(1)} mi`;
+const hours = (s) => {
+  const mins = Math.round(Number(s || 0) / 60);
+  return mins >= 60 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} min`;
+};
+
+// "yesterday", "today", "this week", "last 14 days", "this month". Times are rolling windows, shown in UTC.
+export function parsePeriod(norm, defaultDays, now = Date.now()) {
+  if (/\b(yesterday|shalay)\b/.test(norm)) return { from: now - 2 * DAY, to: now - DAY, label: 'yesterday (24 to 48 hours ago)' };
+  const m = /\b(\d{1,3}) days?\b/.exec(norm);
+  if (m) {
+    const n = Math.min(90, Math.max(1, Number(m[1])));
+    return { from: now - n * DAY, to: now, label: `the last ${n} day${n === 1 ? '' : 's'}` };
+  }
+  if (/\b(week|weekly|toddobaad)\b/.test(norm)) return { from: now - 7 * DAY, to: now, label: 'the last 7 days' };
+  if (/\b(month|monthly|bil)\b/.test(norm)) return { from: now - 30 * DAY, to: now, label: 'the last 30 days' };
+  if (/\b(today|maanta|now)\b/.test(norm)) return { from: now - DAY, to: now, label: 'the last 24 hours' };
+  return { from: now - defaultDays * DAY, to: now, label: defaultDays === 1 ? 'the last 24 hours' : `the last ${defaultDays} days` };
+}
+
+const placeOf = async (geocoder, lat, lng) => {
+  if (lat == null || lng == null) return null;
+  try {
+    const p = await geocoder?.reverse(lat, lng);
+    if (p) return p;
+  } catch {
+    /* fall through to coordinates */
+  }
+  return `${Number(lat).toFixed(4)}, ${Number(lng).toFixed(4)}`;
+};
+
+const tripsOf = async (db, companyId, truckId, period) =>
+  (
+    await db.query(
+      `SELECT t.status, t.started_at, t.ended_at, t.start_latitude, t.start_longitude, t.end_latitude, t.end_longitude,
+              t.distance_meters, t.duration_seconds, d.name AS driver_name
+         FROM trips t JOIN drivers d ON d.id = t.driver_id
+        WHERE t.company_id = $1 AND t.truck_id = $2 AND t.started_at >= $3 AND t.started_at < $4
+        ORDER BY t.started_at DESC LIMIT 50`,
+      [companyId, truckId, new Date(period.from), new Date(period.to)],
+    )
+  ).rows;
+
+// "Where did truck 5 / Hodan go?": the trips in the period, each from where to where.
+async function routeAnswer({ db, auth, geocoder }, truck, period) {
+  const trips = await tripsOf(db, auth.companyId, truck.id, period);
+  const head = `**${label(truck)}**, ${period.label}`;
+  if (!trips.length) {
+    const now = truck.state === 'none' ? '' : `\nLast known position: ${await placeOf(geocoder, truck.latitude, truck.longitude)} (${ago(truck.ageMs, 'en')}).`;
+    return `${head}: no trips were recorded.${now}`;
+  }
+  const dist = trips.reduce((s, t) => s + (t.distance_meters ?? 0), 0);
+  const lines = [`${head}: ${trips.length} trip${trips.length === 1 ? '' : 's'}, ${miles(dist)} in total.`];
+  for (const t of trips.slice(0, 3)) {
+    const from = await placeOf(geocoder, t.start_latitude, t.start_longitude);
+    const to = t.status === 'ACTIVE' ? null : await placeOf(geocoder, t.end_latitude, t.end_longitude);
+    const when = stamp(new Date(t.started_at).getTime());
+    lines.push(`• ${when}: ${from} → ${t.status === 'ACTIVE' ? 'still driving' : to ?? 'unknown'}${t.distance_meters != null ? ` (${miles(t.distance_meters)})` : ''}`);
+  }
+  if (trips.length > 3) lines.push(`…and ${trips.length - 3} more. Open GPS History or Trips to see the full route.`);
+  return lines.join('\n');
+}
+
+// "Make a report": one truck, or the whole fleet, for a period.
+async function reportAnswer({ db, auth }, truck, period) {
+  const title = `Report for ${truck ? `**${label(truck)}**` : 'your fleet'}, ${period.label}`;
+  const params = [auth.companyId, new Date(period.from), new Date(period.to)];
+  if (truck) {
+    const trips = await tripsOf(db, auth.companyId, truck.id, period);
+    const dist = trips.reduce((s, t) => s + (t.distance_meters ?? 0), 0);
+    const dur = trips.reduce((s, t) => s + (t.duration_seconds ?? 0), 0);
+    const drivers = [...new Set(trips.map((t) => t.driver_name))];
+    return [
+      title,
+      `Trips: ${trips.length}`,
+      `Distance: ${miles(dist)}`,
+      `Driving time: ${hours(dur)}`,
+      drivers.length ? `Drivers: ${drivers.join(', ')}` : null,
+      truck.state === 'none' ? null : `Last seen: ${ago(truck.ageMs, 'en')}`,
+    ].filter(Boolean).join('\n');
+  }
+  const { rows } = await db.query(
+    `SELECT k.truck_number, count(t.id)::int AS trips, COALESCE(sum(t.distance_meters), 0)::float8 AS dist, COALESCE(sum(t.duration_seconds), 0)::float8 AS dur
+       FROM trucks k LEFT JOIN trips t ON t.truck_id = k.id AND t.started_at >= $2 AND t.started_at < $3
+      WHERE k.company_id = $1 GROUP BY k.id ORDER BY dist DESC, k.truck_number`,
+    params,
+  );
+  const sum = (key) => rows.reduce((s, r) => s + r[key], 0);
+  const lines = [title, `Trips: ${sum('trips')}`, `Distance: ${miles(sum('dist'))}`, `Driving time: ${hours(sum('dur'))}`];
+  const top = rows.filter((r) => r.trips > 0).slice(0, 5);
+  if (top.length) lines.push('Top trucks:', ...top.map((r) => `• ${r.truck_number}: ${miles(r.dist)}, ${r.trips} trip${r.trips === 1 ? '' : 's'}`));
+  return lines.join('\n');
+}
+
 const TRACK = {
   summary: ['summary', 'fleet', 'overview', 'guud', 'guud ahaan', 'xaalad*', 'status', 'immisa', 'imisa', 'how many', 'tiro', 'total', 'dhammaan', 'all', 'sidee yihiin', 'sidee kuu jiraan', 'xaaladda'],
   offline: ['offline', 'xiriir la aan', 'xiriir ma laha', 'lumay', 'maqan', 'maqan', 'disconnected', 'not reporting', 'kansan', 'ma soo dirin', 'dhimatay'],
@@ -313,6 +412,25 @@ async function trackingAnswer({ db, auth, geocoder }, tokens, norm, lang) {
   const rows = await fleetRows(db, auth.companyId);
   const link = { to: '/company/live-tracking', so: 'Fur Live Tracking', en: 'Open Live Tracking' };
   const mentioned = findTrucks(rows, tokens, norm);
+
+  // Jobs: "where did X go?" and "make a report".
+  const wantsReport = countHits(tokens, norm, ['report*', 'warbixin*']) > 0;
+  const wantsRoute = !wantsReport && (countHits(tokens, norm, ['route', 'routes', 'path', 'visited', 'places', 'went', 'travelled', 'traveled', 'been', 'goes', 'passes', 'drove', 'driven', 'history', 'maray', 'maraa', 'tegay', 'jidka', 'where did', 'where has', 'where does', 'where have']) > 0);
+  if (wantsReport || wantsRoute) {
+    const reportLink = { to: '/company/reports', so: 'Open Reports', en: 'Open Reports' };
+    const routeLink = { to: '/company/gps-history', so: 'Open GPS History', en: 'Open GPS History' };
+    if (mentioned.length > 1) {
+      return { reply: `I found ${mentioned.length} matches: ${list(mentioned)}. Please name one truck or driver.`, link: wantsReport ? reportLink : routeLink };
+    }
+    if (wantsReport) {
+      const period = parsePeriod(norm, 7);
+      return { reply: await reportAnswer({ db, auth, geocoder }, mentioned[0] ?? null, period), link: reportLink };
+    }
+    if (!mentioned.length) {
+      return { reply: 'Which truck or driver? For example: "where did truck 5 go today?" or "where did Hodan go yesterday?"', link: routeLink };
+    }
+    return { reply: await routeAnswer({ db, auth, geocoder }, mentioned[0], parsePeriod(norm, 1)), link: routeLink };
+  }
 
   if (mentioned.length === 1) return { reply: await describeTruck(mentioned[0], lang, geocoder), link };
   if (mentioned.length > 1 && mentioned.length <= 5) {
@@ -370,7 +488,7 @@ async function trackingAnswer({ db, auth, geocoder }, tokens, norm, lang) {
 const SUGGESTIONS = {
   company: {
     so: ['Gaadiidkaaga xaaladdooda', 'Kuwee offline ah?', 'Sidee gaari ugu daraa?', 'Sidee load u sameeyaa?'],
-    en: ['Fleet summary', 'Which trucks are offline?', 'How do I add a truck?', 'How do I create a load?'],
+    en: ['Fleet summary', 'Which trucks are offline?', 'Make a report for the last 7 days', 'How do I add a truck?'],
   },
   admin: {
     so: ['Sidee shirkad u xidhaa?', 'Requests cusub', 'Payments fashilmay'],
@@ -383,7 +501,8 @@ const THANKS = ['mahadsanid', 'mahad', 'thanks', 'thank you', 'thx', 'waad mahad
 
 export async function answer({ db, auth, geocoder }, message) {
   const text = String(message ?? '').trim().slice(0, 300);
-  const lang = detectLang(text);
+  // The assistant speaks English only. (It still understands a few Somali words, but always answers in English.)
+  const lang = 'en';
   const norm = normalize(text);
   const tokens = norm ? norm.split(' ') : [];
   const role = auth.role;
