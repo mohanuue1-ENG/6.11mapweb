@@ -1,0 +1,427 @@
+// The dashboard assistant. It costs nothing to run: no AI service, only rules (keywords) and the company's own data.
+//
+// It does two jobs:
+//   1. Help: how to do things in the dashboard (add a truck, assign a driver, loads, billing ...), with a link to the page.
+//   2. Tracking: "where is truck 5?", "how many trucks are moving?", "who is offline?", answered from the live data.
+//
+// Safety: every query is limited to req.auth.companyId (the session's company, never something the user typed).
+// The text the user types is only compared with words; it is never put into SQL.
+// It answers in Somali when the message looks Somali, otherwise in English.
+import { productsOf } from './plans.js';
+
+const OFFLINE_AFTER_MS = 15 * 60 * 1000;
+const MOVING_FROM_MPS = 2 / 2.23694; // 2 mph, the same rule as the dashboard
+const MPS_TO_MPH = 2.23694;
+
+// ---------------------------------------------------------------- text helpers
+export function normalize(text) {
+  return String(text ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+const SOMALI_MARKERS = [
+  'waa', 'xagee', 'xaggee', 'sidee', 'maxay', 'maxaa', 'gaari', 'gaadhi', 'gaadhiga', 'gaariga', 'gaadiid', 'gaadiidka', 'baabuur', 'darawal', 'darawalka',
+  'ka', 'ku', 'iga', 'ii', 'imisa', 'immisa', 'socda', 'taagan', 'maanta', 'fadlan', 'iisii', 'muuji', 'tus', 'dar', 'kudar', 'abuur', 'mahadsanid',
+  'salaan', 'nabad', 'shirkad', 'lacag', 'bixi', 'xiriir', 'jooga', 'yaa', 'miyaa', 'maya', 'haa', 'cusub', 'liiska', 'ma', 'aan', 'rabaa', 'rabo',
+];
+export function detectLang(text) {
+  const tokens = normalize(text).split(' ');
+  const hits = tokens.filter((t) => SOMALI_MARKERS.includes(t)).length;
+  return hits >= 1 ? 'so' : 'en';
+}
+
+const has = (tokens, norm, key) => {
+  if (key.includes(' ')) return ` ${norm} `.includes(` ${key} `);
+  if (key.endsWith('*')) {
+    const stem = key.slice(0, -1);
+    return tokens.some((t) => t.startsWith(stem));
+  }
+  return tokens.includes(key);
+};
+const countHits = (tokens, norm, keys) => keys.filter((k) => has(tokens, norm, k)).length;
+
+const ago = (ms, lang) => {
+  const m = Math.max(0, Math.round(ms / 60000));
+  if (m < 1) return lang === 'so' ? 'hadda' : 'just now';
+  if (m < 60) return lang === 'so' ? `${m} daqiiqo kahor` : `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return lang === 'so' ? `${h} saac kahor` : `${h} h ago`;
+  const d = Math.round(h / 24);
+  return lang === 'so' ? `${d} maalmood kahor` : `${d} days ago`;
+};
+
+// ---------------------------------------------------------------- word groups
+const W = {
+  add: ['ku dar', 'kudar', 'dar*', 'add', 'create', 'abuur*', 'diiwaangeli*', 'register', 'new', 'cusub', 'samee*', 'furo', 'start'],
+  truck: ['gaari*', 'gaadh*', 'gaadiid*', 'baabuur*', 'truck*', 'vehic*', 'lorry', 'lori*'],
+  driver: ['darawal*', 'driver*', 'sawaq*'],
+  how: ['sidee', 'how', 'maxay', 'maxaa', 'what', 'ma', 'help', 'caawin', 'caawimo', 'tilmaan*'],
+};
+
+// ---------------------------------------------------------------- help topics
+// need: every group must match at least once. keys: any of them adds to the score. roles: who sees it.
+const COMPANY = ['COMPANY_ADMIN', 'DISPATCHER'];
+const TOPICS = [
+  {
+    id: 'add-truck', roles: COMPANY, need: [W.add, W.truck], not: ['assign*', 'ku xir*', 'xir'],
+    link: { to: '/company/trucks', so: 'Fur Trucks', en: 'Open Trucks' },
+    so: 'Gaari cusub ku dar: fur **Trucks** → riix **Add truck** → geli lambarka gaariga (iyo plate-ka) → Save.',
+    en: 'To add a truck: open **Trucks** → click **Add truck** → enter the truck number (and plate) → Save.',
+  },
+  {
+    id: 'add-driver', roles: COMPANY, need: [W.add, W.driver],
+    link: { to: '/company/drivers', so: 'Fur Drivers', en: 'Open Drivers' },
+    so: 'Darawal cusub ku dar: fur **Drivers** → **Add driver** → magaca, taleefanka iyo email/password-ka uu ku gelayo app-ka → Save. Kadib ku xir gaari.',
+    en: 'To add a driver: open **Drivers** → **Add driver** → name, phone and the email/password for the app → Save. Then assign a truck.',
+  },
+  {
+    id: 'assign', roles: COMPANY, need: [['assign*', 'ku xir*', 'xir', 'ku bixi', 'bixi', 'gaarsii', 'connect', 'link', 'ku dhex dar', 'ku jira'], [...W.truck, ...W.driver]],
+    link: { to: '/company/trucks', so: 'Fur Trucks', en: 'Open Trucks' },
+    so: 'Darawal ku xir gaari: fur **Trucks** → gaariga dooro → **Assign Driver** → dooro darawalka. Hal darawal = hal gaari mar kasta.',
+    en: 'To assign a driver to a truck: open **Trucks** → pick the truck → **Assign Driver** → choose the driver. One driver per truck at a time.',
+  },
+  {
+    id: 'live', roles: COMPANY, need: [['live*', 'map*', 'khariidad*', 'khariid*', 'tracking', 'raad*', 'goobta', 'meesha', 'arag*', 'see']],
+    link: { to: '/company/live-tracking', so: 'Fur Live Tracking', en: 'Open Live Tracking' },
+    so: '**Live Tracking** wuxuu khariidadda ku tusaa meesha gaari kasta ku yaal hadda, xawaaraha iyo wakhtiga ugu dambeeyay. Gaari riix si aad u aragto faahfaahinta.',
+    en: '**Live Tracking** shows every truck on the map right now, with speed and last update. Click a truck for details.',
+  },
+  {
+    id: 'history', roles: COMPANY, need: [['history*', 'taariikh*', 'hore*', 'route*', 'jid*', 'dhaqdhaqaaq*', 'maalmihii']],
+    link: { to: '/company/gps-history', so: 'Fur GPS History', en: 'Open GPS History' },
+    so: '**GPS History** wuxuu ku tusaa meelihii gaari maray. Dooro gaariga iyo wakhtiga (laga bilaabo – ilaa).',
+    en: '**GPS History** shows where a truck has been. Choose the truck and the time range (from – to).',
+  },
+  {
+    id: 'trips', roles: COMPANY, need: [['trip*', 'safar*', 'socdaal*']],
+    link: { to: '/company/trips', so: 'Fur Trips', en: 'Open Trips' },
+    so: 'Safarka waxaa bilaaba darawalka app-ka ("Start trip"). Halkan **Trips** ku arag safar kasta, jidkiisa iyo masaafada.',
+    en: 'The driver starts a trip in the app ("Start trip"). In **Trips** you see every trip, its route and distance.',
+  },
+  {
+    id: 'reports', roles: COMPANY, need: [['report*', 'warbixin*', 'warbixi*', 'masaafo*', 'distance', 'export', 'csv']],
+    link: { to: '/company/reports', so: 'Fur Reports', en: 'Open Reports' },
+    so: '**Reports** wuxuu muujiyaa safarrada, masaafada iyo wakhtiga wadista ee xilli la doortay.',
+    en: '**Reports** shows trips, distance and driving time for a period you choose.',
+  },
+  {
+    id: 'notifications', roles: COMPANY, need: [['notif*', 'digniin*', 'ogeysiis*', 'alert*', 'bell']],
+    link: { to: '/company/notifications', so: 'Fur Notifications', en: 'Open Notifications' },
+    so: '**Notifications** waxay ku ogeysiisaa marka gaari dheer taagan yahay ama xaalad muhiim ah dhacdo.',
+    en: '**Notifications** tells you when a truck has been stopped for long or something important happens.',
+  },
+  {
+    id: 'loads', roles: COMPANY, need: [['load*', 'rarka', 'raro', 'dispatch']],
+    link: { to: '/company/loads', so: 'Fur Loads', en: 'Open Loads' },
+    so: '**Loads** (Loadova): riix **New load** → broker, pickup iyo dropoff → dooro darawal iyo gaari → Save. Darawalku wuxuu app-ka ku arkaa wuuna cusboonaysiiyaa ("Picked up", "Delivered").',
+    en: '**Loads** (Loadova): click **New load** → broker, pickup and dropoff → choose a driver and truck → Save. The driver sees it in the app and updates it ("Picked up", "Delivered").',
+  },
+  {
+    id: 'fuel', roles: COMPANY, need: [['fuel*', 'shidaal*', 'gaas', 'diesel', 'saliid*']],
+    link: { to: '/company/fuel', so: 'Fur Fuel', en: 'Open Fuel' },
+    so: '**Fuel**: riix **Add fuel** → gaariga, galoonka iyo qiimaha geli → Save. Waxaad ku aragtaa kharashka shidaalka.',
+    en: '**Fuel**: click **Add fuel** → enter the truck, gallons and price → Save. You can see fuel spending there.',
+  },
+  {
+    id: 'team', roles: ['COMPANY_ADMIN'], need: [['team', 'dispatcher*', 'koox*', 'shaqaale*', 'staff', 'user*', 'isticmaale*']],
+    link: { to: '/company/team', so: 'Fur Team', en: 'Open Team' },
+    so: '**Team**: riix **Add dispatcher** si aad ugu darto qof dispatcher ah. Waad ka beddeli kartaa xogtiisa ama xidhi kartaa.',
+    en: '**Team**: click **Add dispatcher** to add a dispatcher. You can edit or disable them later.',
+  },
+  {
+    id: 'billing', roles: ['COMPANY_ADMIN'], need: [['bill*', 'payment*', 'pay', 'plan*', 'qorshe*', 'lacag*', 'card', 'kaarka', 'subscription*', 'invoice*', 'qiimo*', 'qiimaha', 'price*', 'renew*']],
+    link: { to: '/company/profile', so: 'Fur Company & Plan', en: 'Open Company & Plan' },
+    so: 'Qorshahaaga iyo lacagta: fur **Company & Plan**. Halkaas waxaad ka beddeli kartaa kaarka ("Update payment"). Haddii lacag-bixintu fashilanto, dashboard-ku wuxuu furan yahay 7 maalmood.',
+    en: 'Your plan and payment: open **Company & Plan**. You can update the card there ("Update payment"). If a payment fails, the dashboard stays open for 7 days.',
+  },
+  {
+    id: 'password', roles: [...COMPANY, 'SUPER_ADMIN'], need: [['password*', 'furaha', 'sirta', 'erayga sirta', 'beddel*', 'change']], not: ['lacag'],
+    link: null,
+    so: 'Password beddel: riix magacaaga (kore midig) → **Change password**. Haddii aad is-illowday, bogga login-ka ku riix **Forgot password**.',
+    en: 'To change your password: click your name (top right) → **Change password**. If you forgot it, use **Forgot password** on the login page.',
+  },
+  {
+    id: 'blocked', roles: [...COMPANY, 'SUPER_ADMIN'], need: [['block*', 'xidhan', 'xiran', 'locked', 'suspend*', 'login', 'gal*', 'galin'], ['account*', 'akoon*', 'my', 'kayga', 'login', 'sign', 'gali*', 'galin', 'awoodi*', 'karo*']],
+    not: ['compan*', 'shirkad*', 'user*', 'isticmaale*'],
+    link: null,
+    so: 'Account-ku wuxuu is-xidhaa 10 password khaldan ka dib. Ka codso xiritaanka in la furo adigoo la xiriiraya taageerada (Contact), ama Super Admin ayaa furi kara.',
+    en: 'An account locks itself after 10 wrong passwords. Contact support, or ask the Super Admin to unlock it.',
+  },
+  {
+    id: 'app', roles: COMPANY, need: [['app', 'apk', 'mobile', 'taleefan*', 'phone', 'android', 'iphone']],
+    link: null,
+    so: 'Darawalku wuxuu isticmaalaa app-ka **TRUKOVA** (email/password-ka aad u samaysay). Marka uu "Start trip" riixo, gaariga ayaa la raacaa.',
+    en: 'Drivers use the **TRUKOVA** app (with the email/password you created). When they press "Start trip", the truck is tracked.',
+  },
+  // ---- Super Admin
+  {
+    id: 'sa-companies', roles: ['SUPER_ADMIN'], need: [['compan*', 'shirkad*']],
+    link: { to: '/superadmin/companies', so: 'Fur Companies', en: 'Open Companies' },
+    so: '**Companies**: halkan ka arag shirkad kasta, xaaladdeeda, qorshaheeda; waad xidhi/furi kartaa.',
+    en: '**Companies**: see every company, its status and plan; you can block or open it.',
+  },
+  {
+    id: 'sa-requests', roles: ['SUPER_ADMIN'], need: [['request*', 'codsi*', 'codsiyo*', 'approve*', 'ogolaan*']],
+    link: { to: '/superadmin/requests', so: 'Fur Requests', en: 'Open Requests' },
+    so: '**Requests**: codsiyada cusub ee gelitaanka. Ogolow ama diid; code-ka ayaa lagu diraa email.',
+    en: '**Requests**: new access requests. Approve or reject; a code is emailed.',
+  },
+  {
+    id: 'sa-payments', roles: ['SUPER_ADMIN'], need: [['payment*', 'lacag*', 'pay', 'revenue', 'dakhli*']],
+    link: { to: '/superadmin/payments', so: 'Fur Payments', en: 'Open Payments' },
+    so: '**Payments**: lacagaha shirkadaha ee la bixiyay iyo kuwa fashilmay.',
+    en: '**Payments**: the payments companies made, and the ones that failed.',
+  },
+  {
+    id: 'sa-plans', roles: ['SUPER_ADMIN'], need: [['plan*', 'qorshe*', 'qiimo*', 'price*']],
+    link: { to: '/superadmin/plans', so: 'Fur Plans', en: 'Open Plans' },
+    so: '**Plans**: samee ama beddel qorshayaasha (Trackova, Loadova, Both) iyo qiimahooda.',
+    en: '**Plans**: create or change the plans (Trackova, Loadova, Both) and their prices.',
+  },
+  {
+    id: 'sa-users', roles: ['SUPER_ADMIN'], need: [['user*', 'isticmaale*', 'block*', 'edit*']],
+    link: { to: '/superadmin/users', so: 'Fur Users', en: 'Open Users' },
+    so: '**Users**: raadi qof kasta, edit garee, ama block/open garee.',
+    en: '**Users**: find any person, edit, or block/open them.',
+  },
+  {
+    id: 'sa-audit', roles: ['SUPER_ADMIN'], need: [['audit*', 'security*', 'amni*', 'risk*', 'khatar*', 'logs', 'log']],
+    link: { to: '/superadmin/audit-logs', so: 'Fur Security & Audit', en: 'Open Security & Audit' },
+    so: '**Security & Audit**: dhacdooyinka, heerarka khatarta (high/low), accounts xidhan iyo IP-yada shaki leh.',
+    en: '**Security & Audit**: events, risk levels (high/low), blocked accounts and suspicious IPs.',
+  },
+];
+
+function pickTopic(tokens, norm, role) {
+  let best = null;
+  let bestScore = 0;
+  for (const t of TOPICS) {
+    if (!t.roles.includes(role)) continue;
+    if (t.not && countHits(tokens, norm, t.not) > 0) continue;
+    if (!t.need.every((group) => countHits(tokens, norm, group) > 0)) continue;
+    const score = t.need.reduce((s, g) => s + countHits(tokens, norm, g), 0);
+    if (score > bestScore) {
+      best = t;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- tracking
+async function fleetRows(db, companyId) {
+  const { rows } = await db.query(
+    `SELECT t.id, t.truck_number, t.plate_number, t.status, d.name AS driver_name,
+            c.latitude, c.longitude, c.speed_mps, c.gps_timestamp
+       FROM trucks t
+       LEFT JOIN current_locations c ON c.truck_id = t.id
+       LEFT JOIN driver_truck_assignments a ON a.truck_id = t.id AND a.active
+       LEFT JOIN drivers d ON d.id = a.driver_id
+      WHERE t.company_id = $1 AND t.status <> 'inactive'
+      ORDER BY t.truck_number`,
+    [companyId],
+  );
+  const now = Date.now();
+  return rows.map((r) => {
+    const at = r.gps_timestamp ? new Date(r.gps_timestamp).getTime() : null;
+    let state = 'none';
+    if (at !== null) {
+      if (now - at > OFFLINE_AFTER_MS) state = 'offline';
+      else state = (r.speed_mps ?? 0) >= MOVING_FROM_MPS ? 'moving' : 'stopped';
+    }
+    return { ...r, state, ageMs: at === null ? null : now - at };
+  });
+}
+
+const compact = (s) => normalize(s).replace(/ /g, '');
+const digitsOnly = (s) => {
+  const m = /^\D*0*(\d+)\D*$/.exec(String(s ?? ''));
+  return m ? m[1] : null;
+};
+
+// Which trucks does the message talk about? By truck number, plate, driver name, or a bare number ("gaari 5").
+function findTrucks(rows, tokens, norm) {
+  const padded = ` ${norm} `;
+  const exact = new Set();
+  const loose = new Set();
+  for (const r of rows) {
+    for (const key of [r.truck_number, r.plate_number]) {
+      const n = normalize(key);
+      if (n && padded.includes(` ${n} `)) exact.add(r.id);
+      const c = compact(key);
+      if (c.length >= 2 && tokens.includes(c)) exact.add(r.id);
+    }
+    const name = normalize(r.driver_name);
+    if (name) {
+      const parts = name.split(' ').filter((p) => p.length >= 3);
+      if (padded.includes(` ${name} `) || (parts.length && parts.some((p) => tokens.includes(p)))) exact.add(r.id);
+    }
+    const dg = digitsOnly(r.truck_number);
+    if (dg && tokens.some((t) => /^\d+$/.test(t) && String(Number(t)) === dg)) loose.add(r.id);
+  }
+  const ids = exact.size ? exact : loose;
+  return rows.filter((r) => ids.has(r.id));
+}
+
+const stateWord = (state, lang) => ({
+  moving: lang === 'so' ? 'wuu socdaa' : 'is moving',
+  stopped: lang === 'so' ? 'wuu taagan yahay' : 'is stopped',
+  offline: lang === 'so' ? 'xiriir ma laha (offline)' : 'is offline',
+  none: lang === 'so' ? 'weli ma soo diray goob' : 'has not sent a location yet',
+}[state]);
+
+const label = (r) => `${r.truck_number}${r.driver_name ? ` (${r.driver_name})` : ''}`;
+const list = (rows, max = 10) => {
+  const shown = rows.slice(0, max).map(label).join(', ');
+  return rows.length > max ? `${shown} +${rows.length - max}` : shown;
+};
+
+async function describeTruck(r, lang, geocoder) {
+  let place = null;
+  if (r.latitude != null && r.state !== 'none') {
+    try {
+      place = (await geocoder?.reverse(r.latitude, r.longitude)) ?? null;
+    } catch {
+      place = null;
+    }
+  }
+  const head = lang === 'so' ? `Gaari **${label(r)}** ${stateWord(r.state, lang)}.` : `Truck **${label(r)}** ${stateWord(r.state, lang)}.`;
+  if (r.state === 'none') return head;
+  const mph = Math.round((r.speed_mps ?? 0) * MPS_TO_MPH);
+  const kmh = Math.round((r.speed_mps ?? 0) * 3.6);
+  const where = place || `${Number(r.latitude).toFixed(4)}, ${Number(r.longitude).toFixed(4)}`;
+  return lang === 'so'
+    ? `${head}\nMeesha: ${where}\nXawaaraha: ${mph} mph (${kmh} km/h)\nCusboonaysiin: ${ago(r.ageMs, lang)}`
+    : `${head}\nLocation: ${where}\nSpeed: ${mph} mph (${kmh} km/h)\nLast update: ${ago(r.ageMs, lang)}`;
+}
+
+const TRACK = {
+  summary: ['summary', 'fleet', 'overview', 'guud', 'guud ahaan', 'xaalad*', 'status', 'immisa', 'imisa', 'how many', 'tiro', 'total', 'dhammaan', 'all', 'sidee yihiin', 'sidee kuu jiraan', 'xaaladda'],
+  offline: ['offline', 'xiriir la aan', 'xiriir ma laha', 'lumay', 'maqan', 'maqan', 'disconnected', 'not reporting', 'kansan', 'ma soo dirin', 'dhimatay'],
+  moving: ['moving', 'socda', 'socdaa', 'wadada', 'driving', 'dhaqaaqay', 'orda', 'running'],
+  stopped: ['stopped', 'taagan', 'taagnaa', 'parked', 'istaagay', 'istaagan', 'idle', 'joogsaday', 'joogsan'],
+  trips: ['trip*', 'safar*', 'socdaal*'],
+  loads: ['load*', 'rarka', 'raro', 'rar'],
+};
+
+async function trackingAnswer({ db, auth, geocoder }, tokens, norm, lang) {
+  const rows = await fleetRows(db, auth.companyId);
+  const link = { to: '/company/live-tracking', so: 'Fur Live Tracking', en: 'Open Live Tracking' };
+  const mentioned = findTrucks(rows, tokens, norm);
+
+  if (mentioned.length === 1) return { reply: await describeTruck(mentioned[0], lang, geocoder), link };
+  if (mentioned.length > 1 && mentioned.length <= 5) {
+    const parts = [];
+    for (const r of mentioned) parts.push(await describeTruck(r, lang, geocoder));
+    return { reply: parts.join('\n\n'), link };
+  }
+  if (mentioned.length > 5) {
+    return { reply: lang === 'so' ? `Waxaan helay ${mentioned.length} gaari: ${list(mentioned)}. Fadlan sheeg mid.` : `I found ${mentioned.length} trucks: ${list(mentioned)}. Please name one.`, link };
+  }
+
+  const q = (k) => countHits(tokens, norm, TRACK[k]) > 0;
+  const truckWord = countHits(tokens, norm, W.truck) > 0 || countHits(tokens, norm, W.driver) > 0;
+
+  if (q('loads') && productsOf(auth.user.sub_product).includes('loadova')) {
+    const { rows: lr } = await db.query(`SELECT status, count(*)::int AS n FROM loads WHERE company_id = $1 AND status <> 'delivered' GROUP BY status`, [auth.companyId]);
+    const n = (s) => lr.find((r) => r.status === s)?.n ?? 0;
+    const reply = lang === 'so'
+      ? `Loads furan: ${n('assigned')} la xilsaaray (assigned), ${n('picked_up')} la qaaday (picked up).`
+      : `Open loads: ${n('assigned')} assigned, ${n('picked_up')} picked up.`;
+    return { reply, link: { to: '/company/loads', so: 'Fur Loads', en: 'Open Loads' } };
+  }
+  if (q('trips') && countHits(tokens, norm, ['active', 'socda', 'socdaa', 'hadda', 'now', 'currently', 'furan']) > 0) {
+    const { rows: tr } = await db.query(
+      `SELECT d.name AS driver_name, t.truck_number FROM trips p JOIN drivers d ON d.id = p.driver_id JOIN trucks t ON t.id = p.truck_id
+        WHERE p.company_id = $1 AND p.status = 'ACTIVE' ORDER BY p.started_at DESC LIMIT 20`,
+      [auth.companyId],
+    );
+    const reply = !tr.length
+      ? (lang === 'so' ? 'Hadda safar ma socdo.' : 'No trips in progress right now.')
+      : (lang === 'so' ? `Safarro socda: ${tr.length}. ` : `Trips in progress: ${tr.length}. `) + tr.map((x) => `${x.truck_number} (${x.driver_name})`).join(', ');
+    return { reply, link: { to: '/company/trips', so: 'Fur Trips', en: 'Open Trips' } };
+  }
+
+  const pick = (state) => rows.filter((r) => r.state === state);
+  const stateList = (state, so, en) => {
+    const l = pick(state);
+    const reply = !l.length ? (lang === 'so' ? `Ma jiro gaari ${so}.` : `No trucks ${en}.`) : `${lang === 'so' ? so[0].toUpperCase() + so.slice(1) : en[0].toUpperCase() + en.slice(1)}: ${l.length}. ${list(l)}`;
+    return { reply, link };
+  };
+  if (q('offline')) return stateList('offline', 'offline ah', 'offline');
+  if (q('moving') && !q('summary')) return stateList('moving', 'socda', 'moving');
+  if (q('stopped') && !q('summary')) return stateList('stopped', 'taagan', 'stopped');
+  if (q('summary') && (truckWord || tokens.length <= 3)) {
+    const c = (s) => pick(s).length;
+    const reply = lang === 'so'
+      ? `Gaadiidkaaga: ${rows.length}.\nSocda: ${c('moving')}\nTaagan: ${c('stopped')}\nOffline: ${c('offline')}\nXog la'aan: ${c('none')}`
+      : `Your fleet: ${rows.length} trucks.\nMoving: ${c('moving')}\nStopped: ${c('stopped')}\nOffline: ${c('offline')}\nNo data yet: ${c('none')}`;
+    return { reply, link };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- the entry point
+const SUGGESTIONS = {
+  company: {
+    so: ['Gaadiidkaaga xaaladdooda', 'Kuwee offline ah?', 'Sidee gaari ugu daraa?', 'Sidee load u sameeyaa?'],
+    en: ['Fleet summary', 'Which trucks are offline?', 'How do I add a truck?', 'How do I create a load?'],
+  },
+  admin: {
+    so: ['Sidee shirkad u xidhaa?', 'Requests cusub', 'Payments fashilmay'],
+    en: ['How do I block a company?', 'New requests', 'Failed payments'],
+  },
+};
+
+const HELLO = ['salaan', 'nabad', 'hello', 'hi', 'hey', 'asc', 'salaam', 'good morning', 'subax wanaagsan', 'galab wanaagsan', 'hayo'];
+const THANKS = ['mahadsanid', 'mahad', 'thanks', 'thank you', 'thx', 'waad mahadsan tahay'];
+
+export async function answer({ db, auth, geocoder }, message) {
+  const text = String(message ?? '').trim().slice(0, 300);
+  const lang = detectLang(text);
+  const norm = normalize(text);
+  const tokens = norm ? norm.split(' ') : [];
+  const role = auth.role;
+  const isCompany = role === 'COMPANY_ADMIN' || role === 'DISPATCHER';
+  const suggestions = (isCompany ? SUGGESTIONS.company : SUGGESTIONS.admin)[lang];
+
+  if (!tokens.length) {
+    return { reply: lang === 'so' ? 'Qor su\'aashaada.' : 'Type your question.', suggestions };
+  }
+  if (tokens.length <= 4 && countHits(tokens, norm, THANKS) > 0) {
+    return { reply: lang === 'so' ? 'Adigu mahadsan! Wax kale ma i weydiin kartaa.' : 'You are welcome! Ask me anything else.', suggestions };
+  }
+  if (tokens.length <= 4 && countHits(tokens, norm, HELLO) > 0) {
+    return {
+      reply: lang === 'so'
+        ? 'Salaan! Waxaan ku caawin karaa sida loo isticmaalo dashboard-ka' + (isCompany ? ', iyo inaan kuu sheego meesha gaadiidkaagu ku yaalaan.' : '.')
+        : 'Hello! I can help you use the dashboard' + (isCompany ? ', and tell you where your trucks are.' : '.'),
+      suggestions,
+    };
+  }
+
+  const topic = pickTopic(tokens, norm, role);
+  const how = countHits(tokens, norm, ['sidee', 'how', 'tilmaan*', 'caawin', 'caawimo', 'help']) > 0;
+
+  // "How do I ..." questions go to the help topics first; everything else tries the live data first.
+  let tracked = null;
+  if (isCompany && !(how && topic)) tracked = await trackingAnswer({ db, auth, geocoder }, tokens, norm, lang);
+  if (tracked) return { ...tracked, link: localizeLink(tracked.link, lang), suggestions };
+
+  if (topic) return { reply: topic[lang], link: localizeLink(topic.link, lang), suggestions };
+  return {
+    reply: lang === 'so'
+      ? 'Ma fahmin si fiican. Isku day: "gaari 5 xagee yaal?", "immisa gaari ayaa socda?", ama "sidee darawal ugu daraa?".'
+      : 'I did not understand that. Try: "where is truck 5?", "how many trucks are moving?", or "how do I add a driver?".',
+    suggestions,
+  };
+}
+
+function localizeLink(link, lang) {
+  return link ? { to: link.to, label: link[lang] } : null;
+}

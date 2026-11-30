@@ -6,6 +6,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../../services/api';
 import ChangePasswordModal from '../common/ChangePasswordModal';
 import PaymentBanner from '../common/PaymentBanner';
+import AssistantChat from '../common/AssistantChat';
 import { usePlatformUnread } from '../common/platformNotifications';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
@@ -419,6 +420,7 @@ export default function DashboardLayout({ children }) {
           {children}
         </main>
       </div>
+      <AssistantChat />
     </div>
   );
 }

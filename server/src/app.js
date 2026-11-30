@@ -24,6 +24,7 @@ import { loadRoutes, driverLoadRoutes } from './routes/loads.js';
 import { fuelRoutes, driverFuelRoutes } from './routes/fuel.js';
 import { productsOf } from './services/plans.js';
 import { adminRoutes } from './routes/admin.js';
+import { assistantRoutes } from './routes/assistant.js';
 import { accessRoutes } from './routes/access.js';
 import { createMailer } from './services/mailer.js';
 import { createPaymentProvider } from './services/payments.js';
@@ -124,6 +125,8 @@ export function createApp({ db, config, mailer = createMailer(config), payments 
   api.use('/trips', ...gate, tripRoutes(deps));
   api.use('/reports', ...gate, reportRoutes(deps));
   api.use('/notifications', ...gate, notificationRoutes(deps));
+  // The dashboard helper: 20 questions a minute is plenty and keeps it from being hammered.
+  api.use('/assistant', limiter(config.assistantRateLimitPerMinute), ...gate, assistantRoutes(deps));
   api.use(billingRoutes(deps));
   api.use('/admin', adminRoutes(deps));
 

@@ -52,6 +52,7 @@ export function loadConfig(env = process.env) {
     tripFixMaxAgeSeconds: int(env.TRIP_FIX_MAX_AGE_SECONDS, 120),
     tripFixMaxAccuracyMeters: int(env.TRIP_FIX_MAX_ACCURACY_METERS, 100),
     gpsRateLimitPerMinute: int(env.GPS_RATE_LIMIT_PER_MINUTE, 120),
+    assistantRateLimitPerMinute: int(env.ASSISTANT_RATE_LIMIT_PER_MINUTE, 20),
     // Place names for positions. Empty turns them off. The public service needs a real contact in the User-Agent.
     geocoderUrl: env.GEOCODER_URL ?? (env.NODE_ENV === 'test' ? '' : 'https://nominatim.openstreetmap.org/reverse'),
     geocoderUserAgent: env.GEOCODER_USER_AGENT || '611-drive-gps/1.0 (fleet tracking)',
