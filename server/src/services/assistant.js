@@ -8,6 +8,10 @@
 // The text the user types is only compared with words; it is never put into SQL.
 // It always answers in English.
 import { productsOf } from './plans.js';
+import { buildMessage, maskEmail } from './assistantActions.js';
+
+// Loads belong to Loadova: same rule as the /loads routes.
+const loadovaOn = (auth, config) => !config?.requireSubscription || auth.role === 'SUPER_ADMIN' || productsOf(auth.user.sub_product).includes('loadova');
 
 const OFFLINE_AFTER_MS = 15 * 60 * 1000;
 const MOVING_FROM_MPS = 2 / 2.23694; // 2 mph, the same rule as the dashboard
@@ -216,12 +220,13 @@ function pickTopic(tokens, norm, role) {
 // ---------------------------------------------------------------- tracking
 async function fleetRows(db, companyId) {
   const { rows } = await db.query(
-    `SELECT t.id, t.truck_number, t.plate_number, t.status, d.name AS driver_name,
+    `SELECT t.id, t.truck_number, t.plate_number, t.status, d.name AS driver_name, d.id AS driver_id, d.user_id AS driver_user_id, u.email AS driver_email,
             c.latitude, c.longitude, c.speed_mps, c.gps_timestamp
        FROM trucks t
        LEFT JOIN current_locations c ON c.truck_id = t.id
        LEFT JOIN driver_truck_assignments a ON a.truck_id = t.id AND a.active
        LEFT JOIN drivers d ON d.id = a.driver_id
+       LEFT JOIN users u ON u.id = d.user_id
       WHERE t.company_id = $1 AND t.status <> 'inactive'
       ORDER BY t.truck_number`,
     [companyId],
@@ -408,10 +413,65 @@ const TRACK = {
   loads: ['load*', 'rarka', 'raro', 'rar'],
 };
 
-async function trackingAnswer({ db, auth, geocoder }, tokens, norm, lang) {
+async function trackingAnswer({ db, auth, geocoder, actions, config }, tokens, norm, lang) {
   const rows = await fleetRows(db, auth.companyId);
   const link = { to: '/company/live-tracking', so: 'Fur Live Tracking', en: 'Open Live Tracking' };
   const mentioned = findTrucks(rows, tokens, norm);
+
+  // Doing things: message a driver. Always a proposal first; nothing is sent until the person confirms.
+  // "tell me ..." / "send me ..." is a question for the assistant, not a message for a driver.
+  const forMe = tokens.includes('me') || tokens.includes('us');
+  const verb = !forMe && countHits(tokens, norm, ['ask', 'tell', 'email', 'mail', 'message', 'notify', 'remind', 'text', 'send', 'forward', 'share', 'warn']) > 0;
+  const loadWord = countHits(tokens, norm, ['load', 'loads']) > 0;
+  const wantsLoadSend = verb && loadWord;
+  const wantsLocation = verb && countHits(tokens, norm, ['location', 'gps']) > 0 && !wantsLoadSend;
+  const wantsCheckin = !wantsLoadSend && !wantsLocation && (countHits(tokens, norm, ['are you driving', 'check on', 'check in', 'not moving', 'no movement', 'still driving', 'is he driving', 'is she driving', 'ask if']) > 0 || (verb && countHits(tokens, norm, ['driving']) > 0));
+  if (actions && (wantsLoadSend || wantsLocation || wantsCheckin)) {
+    const actLink = { to: '/company/drivers', so: 'Open Drivers', en: 'Open Drivers' };
+    if (mentioned.length > 1) return { reply: `I found ${mentioned.length} matches: ${list(mentioned)}. Please name one truck or driver.`, link: actLink };
+    let kind = wantsLoadSend ? 'load' : wantsLocation ? 'location' : 'checkin';
+    let who = mentioned[0] ?? null;
+    let load = null;
+    if (kind === 'load') {
+      if (!loadovaOn(auth, config)) return { reply: 'Your plan does not include Loads (Loadova).', link: null };
+      const { rows: lr } = await db.query(
+        `SELECT l.id, l.load_number, l.status, l.driver_id, d.name AS driver_name, d.user_id AS driver_user_id, u.email AS driver_email
+           FROM loads l LEFT JOIN drivers d ON d.id = l.driver_id LEFT JOIN users u ON u.id = d.user_id
+          WHERE l.company_id = $1 ORDER BY l.created_at DESC LIMIT 200`,
+        [auth.companyId],
+      );
+      const padded = ` ${norm} `;
+      load = lr.find((l) => {
+        const n = normalize(l.load_number);
+        return n && (padded.includes(` ${n} `) || tokens.includes(compact(l.load_number)));
+      });
+      if (!load && who?.driver_id) load = lr.find((l) => l.driver_id === who.driver_id && l.status !== 'delivered');
+      if (!load) return { reply: 'Which load? Say the load number, for example: "send load 1234 to Hodan".', link: { to: '/company/loads', so: 'Open Loads', en: 'Open Loads' } };
+      if (!load.driver_id) return { reply: `Load #${load.load_number} has no driver yet. Assign a driver first.`, link: { to: '/company/loads', so: 'Open Loads', en: 'Open Loads' } };
+      who = { driver_id: load.driver_id, driver_name: load.driver_name, driver_user_id: load.driver_user_id, driver_email: load.driver_email, truck_number: null };
+    } else if (!who) {
+      return { reply: 'Which driver or truck? For example: "ask Hodan to turn on location" or "check on truck 5".', link: actLink };
+    }
+    if (!who.driver_id) return { reply: `${who.truck_number} has no driver assigned.`, link: actLink };
+    if (!who.driver_user_id) return { reply: `${who.driver_name} has no app login, so I cannot message them.`, link: actLink };
+    if (kind === 'checkin' && who.state === 'moving') {
+      return { reply: `${label(who)} is moving right now (${Math.round((who.speed_mps ?? 0) * MPS_TO_MPH)} mph). No need to check.`, link: { to: '/company/live-tracking', so: 'Open Live Tracking', en: 'Open Live Tracking' } };
+    }
+    const minutes = who.ageMs == null ? null : who.ageMs / 60000;
+    const data = { driverName: who.driver_name, company: auth.user.company_name, truckNumber: who.truck_number, minutes, load };
+    if (kind === 'load') data.load = { load_number: load.load_number, status: load.status }; // preview only; the real details are read again when sending
+    const msg = kind === 'load' ? { subject: `Load #${load.load_number}`, pushBody: 'Full load details (pickup, dropoff, time, broker, truck) by email and notification.' } : buildMessage(kind, data);
+    const id = actions.propose(auth, kind, { driverId: who.driver_id, truckNumber: who.truck_number, minutes, loadId: load?.id });
+    const to = who.driver_email ? ` (${maskEmail(who.driver_email)})` : '';
+    return {
+      reply: `I can email and notify **${who.driver_name}**${to}.
+Email subject: "${msg.subject}"
+Notification: "${msg.pushBody}"
+Send it?`,
+      action: { id, label: 'Send email + notification' },
+      link: null,
+    };
+  }
 
   // Jobs: "where did X go?" and "make a report".
   const wantsReport = countHits(tokens, norm, ['report*', 'warbixin*']) > 0;
@@ -445,7 +505,7 @@ async function trackingAnswer({ db, auth, geocoder }, tokens, norm, lang) {
   const q = (k) => countHits(tokens, norm, TRACK[k]) > 0;
   const truckWord = countHits(tokens, norm, W.truck) > 0 || countHits(tokens, norm, W.driver) > 0;
 
-  if (q('loads') && productsOf(auth.user.sub_product).includes('loadova')) {
+  if (q('loads') && loadovaOn(auth, config)) {
     const { rows: lr } = await db.query(`SELECT status, count(*)::int AS n FROM loads WHERE company_id = $1 AND status <> 'delivered' GROUP BY status`, [auth.companyId]);
     const n = (s) => lr.find((r) => r.status === s)?.n ?? 0;
     const reply = lang === 'so'
@@ -499,7 +559,7 @@ const SUGGESTIONS = {
 const HELLO = ['salaan', 'nabad', 'hello', 'hi', 'hey', 'asc', 'salaam', 'good morning', 'subax wanaagsan', 'galab wanaagsan', 'hayo'];
 const THANKS = ['mahadsanid', 'mahad', 'thanks', 'thank you', 'thx', 'waad mahadsan tahay'];
 
-export async function answer({ db, auth, geocoder }, message) {
+export async function answer({ db, auth, geocoder, actions, config }, message) {
   const text = String(message ?? '').trim().slice(0, 300);
   // The assistant speaks English only. (It still understands a few Somali words, but always answers in English.)
   const lang = 'en';
@@ -529,7 +589,7 @@ export async function answer({ db, auth, geocoder }, message) {
 
   // "How do I ..." questions go to the help topics first; everything else tries the live data first.
   let tracked = null;
-  if (isCompany && !(how && topic)) tracked = await trackingAnswer({ db, auth, geocoder }, tokens, norm, lang);
+  if (isCompany && !(how && topic)) tracked = await trackingAnswer({ db, auth, geocoder, actions, config }, tokens, norm, lang);
   if (tracked) return { ...tracked, link: localizeLink(tracked.link, lang), suggestions };
 
   if (topic) return { reply: topic[lang], link: localizeLink(topic.link, lang), suggestions };

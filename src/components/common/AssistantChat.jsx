@@ -67,12 +67,36 @@ export default function AssistantChat() {
     setBusy(true);
     try {
       const r = await api('/assistant', { method: 'POST', body: { message: q } });
-      setMessages((m) => [...m, { from: 'bot', text: r.reply, link: r.link }]);
+      setMessages((m) => [...m, { from: 'bot', text: r.reply, link: r.link, action: r.action ? { ...r.action, state: 'ready' } : undefined }]);
       setSuggestions(r.suggestions || []);
     } catch (err) {
       setMessages((m) => [...m, { from: 'bot', text: errorMessage(err, 'Something went wrong. Please try again.') }]);
     } finally {
       setBusy(false);
+    }
+  };
+
+  // The assistant proposed to message a driver. Nothing is sent until the person clicks Send.
+  const decide = async (index, cancel) => {
+    const action = messages[index]?.action;
+    if (!action || action.state !== 'ready') return;
+    const mark = (state) => setMessages((m) => m.map((x, i) => (i === index ? { ...x, action: { ...x.action, state } } : x)));
+    mark('working');
+    try {
+      const r = await api('/assistant/confirm', { method: 'POST', body: { actionId: action.id, cancel: cancel || undefined } });
+      mark('done');
+      if (cancel) {
+        setMessages((m) => [...m, { from: 'bot', text: 'Cancelled. Nothing was sent.' }]);
+      } else {
+        const parts = [r.emailSent ? `an email to ${r.emailTo}` : null, r.pushSent ? 'a notification to their phone' : null].filter(Boolean);
+        const text = parts.length
+          ? `Sent ${parts.join(' and ')} for ${r.driverName}.`
+          : `Nothing could be delivered to ${r.driverName}: email is not set up and the phone has no notifications on. Please call them.`;
+        setMessages((m) => [...m, { from: 'bot', text }]);
+      }
+    } catch (err) {
+      mark('done');
+      setMessages((m) => [...m, { from: 'bot', text: errorMessage(err, 'That did not work. Please ask me again.') }]);
     }
   };
 
@@ -122,6 +146,10 @@ export default function AssistantChat() {
                 <br />
                 <em>"make a report for the last 7 days"</em>
                 <br />
+                <em>"ask Hodan to turn on location"</em>
+                <br />
+                <em>"send load 1234 to Hodan"</em>
+                <br />
                 <em>"how do I add a truck?"</em>
               </p>
             )}
@@ -129,6 +157,26 @@ export default function AssistantChat() {
               <div key={i} className={m.from === 'me' ? 'flex justify-end' : 'flex justify-start'}>
                 <div className={`max-w-[85%] whitespace-pre-line rounded-2xl px-3 py-2 ${m.from === 'me' ? 'bg-brand-green text-[#052E16]' : 'bg-line/40'}`}>
                   <Rich text={m.text} />
+                  {m.action && m.action.state !== 'done' && (
+                    <div className="mt-2 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => decide(i, false)}
+                        disabled={m.action.state !== 'ready'}
+                        className="h-8 px-3 rounded-lg bg-brand-green text-[#052E16] text-xs font-semibold disabled:opacity-60"
+                      >
+                        {m.action.state === 'working' ? 'Sending…' : 'Send'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => decide(i, true)}
+                        disabled={m.action.state !== 'ready'}
+                        className="h-8 px-3 rounded-lg border border-line text-xs font-semibold disabled:opacity-60"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
                   {m.link && (
                     <button
                       type="button"

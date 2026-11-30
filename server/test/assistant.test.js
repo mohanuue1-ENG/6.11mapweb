@@ -170,3 +170,79 @@ test('jobs: where did a truck or driver go, and make a report', async () => {
   assert.match(other.reply, /Trips: 0/);
   assert.doesNotMatch((await ask(b, 'where did Hodan go?')).reply, /T-05/);
 });
+
+test('actions: message a driver only after the person confirms, with fixed text and no money', async () => {
+  const mailBefore = ctx.mail.length;
+
+  // 1. Ask the driver to turn on location: a proposal first, nothing is sent yet.
+  const p1 = await ask(a, 'ask Hodan to turn on location');
+  assert.match(p1.reply, /Hodan Ali/);
+  assert.match(p1.reply, /h\*\*\*@example\.test|\*\*\*@example\.test/);
+  assert.ok(p1.action?.id);
+  assert.equal(ctx.mail.length, mailBefore);
+
+  // Only the same person can confirm it; another company cannot.
+  assert.equal((await as(b).post('/assistant/confirm', { actionId: p1.action.id })).status, 404);
+  const ok = await as(a).post('/assistant/confirm', { actionId: p1.action.id });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.emailSent, true);
+  assert.equal(ctx.mail.length, mailBefore + 1);
+  assert.match(ctx.mail.at(-1).subject, /turn on your location/i);
+  assert.match(ctx.mail.at(-1).text, /Hodan Ali/);
+  // Once only.
+  assert.equal((await as(a).post('/assistant/confirm', { actionId: p1.action.id })).status, 404);
+
+  // The audit log records it.
+  const log = await ctx.db.query(`SELECT 1 FROM audit_logs WHERE action = 'ASSISTANT_DRIVER_MESSAGE' AND company_id = $1`, [a.companyId]);
+  assert.equal(log.rows.length, 1);
+
+  // 2. Cancel sends nothing.
+  const p2 = await ask(a, 'tell truck 5 driver to open gps');
+  assert.ok(p2.action?.id);
+  assert.equal((await as(a).post('/assistant/confirm', { actionId: p2.action.id, cancel: true })).status, 200);
+  assert.equal((await as(a).post('/assistant/confirm', { actionId: p2.action.id })).status, 404);
+  assert.equal(ctx.mail.length, mailBefore + 1);
+
+  // 3. Check-in: the truck is moving, so no message is proposed.
+  const moving = await ask(a, 'check on truck 5');
+  assert.match(moving.reply, /moving right now/);
+  assert.equal(moving.action, undefined);
+  // Make it stand still for 20 minutes, and the assistant proposes "Are you driving?".
+  await ctx.db.query(`UPDATE current_locations SET speed_mps = 0, gps_timestamp = now() - interval '12 minutes' WHERE truck_id = $1`, [truckA.id]);
+  const idle = await ask(a, 'are you driving? check on Hodan');
+  assert.match(idle.reply, /Are you driving\?/);
+  const sentIdle = await as(a).post('/assistant/confirm', { actionId: idle.action.id });
+  assert.equal(sentIdle.status, 200);
+  assert.match(ctx.mail.at(-1).text, /move for 12 minutes/);
+});
+
+test('actions: send a load to its driver (no money in it), and questions to the assistant are not actions', async () => {
+  const load = await as(a).post('/loads', {
+    loadNumber: 'LD-777', loadDate: '2026-12-01', broker: 'Acme Brokers', pickupLocation: 'Dallas, TX', pickupTime: '08:00',
+    dropoffLocation: 'Houston, TX', dropoffTime: '16:30', cashInCents: 123456, driverId: driverA.id, truckId: truckA.id,
+  });
+  assert.equal(load.status, 201, JSON.stringify(load.body));
+
+  const p = await ask(a, 'send load LD-777 to the driver');
+  assert.ok(p.action?.id, JSON.stringify(p));
+  const before = ctx.mail.length;
+  assert.equal((await as(a).post('/assistant/confirm', { actionId: p.action.id })).status, 200);
+  assert.equal(ctx.mail.length, before + 1);
+  const mail = ctx.mail.at(-1);
+  assert.match(mail.subject, /Load #LD-777: Dallas, TX → Houston, TX/);
+  for (const part of ['Acme Brokers', 'Pickup: Dallas, TX, 08:00', 'Dropoff: Houston, TX, 16:30', 'Truck: T-05']) assert.ok(mail.text.includes(part), part);
+  assert.doesNotMatch(mail.text, /1234|123456|cash|pay/i);
+
+  // By driver name: the driver's open load.
+  assert.ok((await ask(a, 'email Hodan her load details')).action?.id);
+  // Unknown load number, and nothing to guess.
+  assert.match((await ask(a, 'send load to someone')).reply, /Which load/);
+  // "tell me" / "send me" are questions, not messages to a driver.
+  assert.equal((await ask(a, 'tell me the location of truck 5')).action, undefined);
+  assert.equal((await ask(a, 'send me the load list')).action, undefined);
+  // Another company cannot use this company's load.
+  assert.equal((await ask(b, 'send load LD-777 to the driver')).action, undefined);
+  // Super admin has no confirm.
+  const root = await ctx.createSuperAdmin();
+  assert.equal((await as(root).post('/assistant/confirm', { actionId: p.action.id })).status, 403);
+});
