@@ -225,6 +225,7 @@ export function tripRoutes({ db, config, authenticate, events, mailer, geocoder 
           speedMps: p.speedMps,
           gpsTimestamp: p.gpsTimestamp,
           ...(p.stop ? { stop: true, stopSeconds: p.stopSeconds } : {}),
+          ...(p.gapBefore ? { gapBefore: true } : {}),
         })),
       });
     }),

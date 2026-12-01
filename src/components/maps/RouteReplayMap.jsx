@@ -65,7 +65,18 @@ export default function RouteReplayMap({ route = [], height = '420px' }) {
       if (tip) m.bindTooltip(tip);
       return m.addTo(layerRef.current);
     };
-    L.polyline(pts, { color: '#22C55E', weight: 4, opacity: 0.9 }).addTo(layerRef.current);
+    // The line is broken where the route has a hole (the phone stopped tracking): the two sides are not joined by a straight
+    // line over the buildings. A thin dashed line shows that something is missing there.
+    const segments = [];
+    route.forEach((p, i) => {
+      if (i === 0 || p.gapBefore) segments.push([]);
+      segments[segments.length - 1].push([p.latitude, p.longitude]);
+    });
+    L.polyline(segments, { color: '#22C55E', weight: 4, opacity: 0.9 }).addTo(layerRef.current);
+    for (let i = 1; i < segments.length; i += 1) {
+      const from = segments[i - 1][segments[i - 1].length - 1];
+      L.polyline([from, segments[i][0]], { color: '#94A3B8', weight: 2, opacity: 0.8, dashArray: '4 8' }).bindTooltip('No location was recorded here').addTo(layerRef.current);
+    }
     dot(pts[0], '#22C55E', 8, 'Start');
     if (pts.length > 1) dot(pts[pts.length - 1], '#EF4444', 8, 'End');
     cursorRef.current = dot(pts[0], '#3B82F6', 6);

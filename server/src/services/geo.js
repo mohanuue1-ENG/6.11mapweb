@@ -2,6 +2,12 @@
 // decided; this is the default: great-circle (haversine) length of the recorded
 // route, after discarding unreliable points. Tune the limits below on real trips.
 const EARTH_RADIUS_M = 6371008.8;
+
+// A hole in a route: no point for more than GAP_SECONDS AND the truck is more than GAP_METRES away from the last one.
+// That happens when the phone's tracking was stopped (the app closed, the battery saver) and started again somewhere else.
+// The map must not join the two sides with a straight line over buildings, and that leg is not counted as distance.
+export const GAP_SECONDS = 180;
+export const GAP_METRES = 200;
 const rad = (d) => (d * Math.PI) / 180;
 
 export function haversineMeters(a, b) {
@@ -27,6 +33,11 @@ export function routeDistance(points, { maxAccuracyM = 100, maxSpeedMps = 55, mi
     const d = haversineMeters(prev, p);
     // Standing still: GPS jitter must not add up to fake distance.
     if (d < minSegmentM) continue;
+    // A hole in the route (tracking was off): nobody knows how the truck drove it, so it is not counted.
+    if (seconds > GAP_SECONDS && d > GAP_METRES) {
+      prev = p;
+      continue;
+    }
     // A jump faster than any truck can drive is a GPS glitch: skip that leg.
     if (d / seconds <= maxSpeedMps) total += d;
     prev = p;
@@ -92,5 +103,13 @@ export function cleanRoute(points, { maxAccuracyM = 100, maxSpeedMps = 55, stopR
     if (out[i].stop || haversineMeters(thin[thin.length - 1], out[i]) >= minStepM) thin.push(out[i]);
   }
   thin.push(out[out.length - 1]);
+
+  // 4. mark where the route has a hole, so the map breaks the line there. A stop point covers a stretch of time: the hole
+  // is measured from the END of that stretch.
+  for (let i = 1; i < thin.length; i += 1) {
+    const before = thin[i - 1];
+    const beforeEnd = before.stop ? before.timeMs + before.stopSeconds * 1000 : before.timeMs;
+    if ((thin[i].timeMs - beforeEnd) / 1000 > GAP_SECONDS && haversineMeters(before, thin[i]) > GAP_METRES) thin[i] = { ...thin[i], gapBefore: true };
+  }
   return thin;
 }

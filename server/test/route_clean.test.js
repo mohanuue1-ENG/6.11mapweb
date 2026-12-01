@@ -42,3 +42,30 @@ test('short and empty routes are returned as they are', () => {
   assert.equal(cleanRoute(two), two);
   assert.ok(haversineMeters(two[0], two[1]) === 0);
 });
+
+test('a hole in the route (the app was closed) is marked, and is not counted as distance', async () => {
+  const { GAP_SECONDS, routeDistance } = await import('../src/services/geo.js');
+  assert.equal(GAP_SECONDS, 180);
+  // Drives 0-4 min, nothing for 20 minutes, then drives again 3 km away.
+  const route = [];
+  for (let m = 0; m <= 4; m += 1) route.push(pt(m, 32.0 + m * 0.002, -96.0));
+  for (let m = 24; m <= 28; m += 1) route.push(pt(m, 32.03 + (m - 24) * 0.002, -96.0));
+  const out = cleanRoute(route);
+  const gaps = out.filter((p) => p.gapBefore);
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0].timeMs, route[5].timeMs);
+
+  const withHole = routeDistance(route);
+  const driven = routeDistance([...route.slice(0, 5)]) + routeDistance(route.slice(5));
+  assert.ok(withHole >= driven - 10 && withHole <= driven + 10, `hole not counted (${withHole} vs ${driven})`);
+
+  // No hole when the points are only a bit apart in time, or the truck did not move.
+  const steady = [];
+  for (let m = 0; m <= 12; m += 2) steady.push(pt(m, 32.0 + m * 0.0005, -96.0));
+  assert.equal(cleanRoute(steady).filter((p) => p.gapBefore).length, 0);
+  // A stop followed by driving is not a hole: the stop point lasts until the truck leaves.
+  const stopThenGo = [pt(0, 32.0, -96.0)];
+  for (let m = 1; m <= 10; m += 1) stopThenGo.push(pt(m, 32.0, -96.0));
+  stopThenGo.push(pt(11, 32.001, -96.0), pt(12, 32.002, -96.0));
+  assert.equal(cleanRoute(stopThenGo).filter((p) => p.gapBefore).length, 0);
+});
