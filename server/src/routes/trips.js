@@ -8,6 +8,7 @@ import { TRIP_SELECT, toTrip, validateFix, recordFix, loadRoute, distanceOf, dow
 import { notify } from '../services/notifications.js';
 import { audit } from '../services/audit.js';
 import { emailTripReport } from '../services/tripEmail.js';
+import { cleanRoute } from '../services/geo.js';
 
 const miles = (m) => (m / 1609.344).toFixed(1);
 const isoDate = z.string().datetime({ offset: true });
@@ -217,11 +218,13 @@ export function tripRoutes({ db, config, authenticate, events, mailer, geocoder 
         trip: toTrip(rows[0]),
         routePointCount: route.length,
         stops: await loadStops(db, req.auth.companyId, id),
-        route: downsample(route).map((p) => ({
+        // The route to draw: noise (stand-still zigzags, GPS spikes) removed. The stored points and the distance are untouched.
+        route: downsample(cleanRoute(route)).map((p) => ({
           latitude: p.latitude,
           longitude: p.longitude,
           speedMps: p.speedMps,
           gpsTimestamp: p.gpsTimestamp,
+          ...(p.stop ? { stop: true, stopSeconds: p.stopSeconds } : {}),
         })),
       });
     }),
