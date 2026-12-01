@@ -297,9 +297,12 @@ const list = (rows, max = 10) => {
 
 async function describeTruck(r, lang, geocoder) {
   let place = null;
+  let zip = null;
   if (r.latitude != null && r.state !== 'none') {
     try {
-      place = (await geocoder?.reverse(r.latitude, r.longitude)) ?? null;
+      const found = await geocoder?.reverse(r.latitude, r.longitude);
+      place = nameOfPlace(found);
+      zip = (found && typeof found === 'object' && found.postcode) || null;
     } catch {
       place = null;
     }
@@ -309,9 +312,18 @@ async function describeTruck(r, lang, geocoder) {
   const mph = Math.round((r.speed_mps ?? 0) * MPS_TO_MPH);
   const kmh = Math.round((r.speed_mps ?? 0) * 3.6);
   const where = place || `${Number(r.latitude).toFixed(4)}, ${Number(r.longitude).toFixed(4)}`;
+  // The exact position: the address with its ZIP code, the coordinates, and a link that opens it in Google Maps.
+  const lat = Number(r.latitude);
+  const lng = Number(r.longitude);
+  const exact = [
+    place ? `Address: ${place}${zip ? ` ${zip}` : ''}` : null,
+    zip ? `Zip code: ${zip}` : null,
+    `Coordinates: ${Math.abs(lat).toFixed(5)}° ${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lng).toFixed(5)}° ${lng >= 0 ? 'E' : 'W'}`,
+    `Map: https://www.google.com/maps?q=${lat.toFixed(6)},${lng.toFixed(6)}`,
+  ].filter(Boolean);
   return lang === 'so'
     ? `${head}\nMeesha: ${where}\nXawaaraha: ${mph} mph (${kmh} km/h)\nCusboonaysiin: ${ago(r.ageMs, lang)}`
-    : `${head}\nLocation: ${where}\nSpeed: ${mph} mph (${kmh} km/h)\nLast update: ${ago(r.ageMs, lang)}`;
+    : `${head}\nLocation: ${where}\nSpeed: ${mph} mph (${kmh} km/h)\nLast update: ${ago(r.ageMs, lang)}\n${exact.join('\n')}`;
 }
 
 // ---------------------------------------------------------------- routes and reports
@@ -339,11 +351,38 @@ export function parsePeriod(norm, defaultDays, now = Date.now()) {
   return { from: now - defaultDays * DAY, to: now, label: defaultDays === 1 ? 'the last 24 hours' : `the last ${defaultDays} days` };
 }
 
+// The geocoder answers with an object ({ name, road, city, ... }); a text is also accepted.
+const nameOfPlace = (p) => (!p ? null : typeof p === 'string' ? p : p.name || p.displayName || null);
+
+const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// "ask Hodan are you delivered" -> "Are you delivered". Removes the verb, the word truck/driver and the name or number used.
+export function extractQuestion(text, who) {
+  let t = String(text ?? '').trim();
+  t = t.replace(/^(please\s+)?(ask|tell|message|text|email|mail|notify|remind|warn|send)\s+/i, '');
+  t = t.replace(/^(the\s+)?(truck|driver|gaari|darawal)\s+/i, '');
+  const candidates = [who.truck_number, who.plate_number, who.driver_name, ...String(who.driver_name ?? '').split(/\s+/)]
+    .filter((x) => x && String(x).length >= 2)
+    .sort((a, b) => String(b).length - String(a).length);
+  let removed = false;
+  for (const c of candidates) {
+    const re = new RegExp(`^${escapeRegExp(c)}\\b[\\s,:-]*`, 'i');
+    if (re.test(t)) {
+      t = t.replace(re, '');
+      removed = true;
+      break;
+    }
+  }
+  if (!removed) t = t.replace(/^\S+[\s,:-]*/, ''); // a name with a wrong letter: drop the first word
+  t = t.replace(/^(to|that)\s+/i, '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  return t ? t[0].toUpperCase() + t.slice(1) : '';
+}
+
 const placeOf = async (geocoder, lat, lng) => {
   if (lat == null || lng == null) return null;
   try {
     const p = await geocoder?.reverse(lat, lng);
-    if (p) return p;
+    if (p) return nameOfPlace(p);
   } catch {
     /* fall through to coordinates */
   }
@@ -422,7 +461,7 @@ const TRACK = {
   loads: ['load*', 'rarka', 'raro', 'rar'],
 };
 
-async function trackingAnswer({ db, auth, geocoder, actions, config }, tokens, norm, lang) {
+async function trackingAnswer({ db, auth, geocoder, actions, config, text }, tokens, norm, lang) {
   const rows = await fleetRows(db, auth.companyId);
   const link = { to: '/company/live-tracking', so: 'Fur Live Tracking', en: 'Open Live Tracking' };
   const mentioned = findTrucks(rows, tokens, norm);
@@ -436,10 +475,12 @@ async function trackingAnswer({ db, auth, geocoder, actions, config }, tokens, n
   const wantsLoadSend = verb && loadWord && !wantsAssign;
   const wantsLocation = verb && countHits(tokens, norm, ['location', 'gps']) > 0 && !wantsLoadSend && !wantsAssign;
   const wantsCheckin = !wantsAssign && !wantsLoadSend && !wantsLocation && (countHits(tokens, norm, ['are you driving', 'check on', 'check in', 'not moving', 'no movement', 'still driving', 'is he driving', 'is she driving', 'ask if']) > 0 || (verb && countHits(tokens, norm, ['driving']) > 0));
-  if (actions && (wantsAssign || wantsLoadSend || wantsLocation || wantsCheckin)) {
+  // "ask Hodan are you delivered": any other message to one driver is a QUESTION for the driver (the person confirms it first).
+  const wantsAsk = verb && !wantsAssign && !wantsLoadSend && !wantsLocation && !wantsCheckin && mentioned.length === 1;
+  if (actions && (wantsAssign || wantsLoadSend || wantsLocation || wantsCheckin || wantsAsk)) {
     const actLink = { to: '/company/drivers', so: 'Open Drivers', en: 'Open Drivers' };
     if (mentioned.length > 1) return { reply: `I found ${mentioned.length} matches: ${list(mentioned)}. Please name one truck or driver.`, link: actLink };
-    let kind = wantsAssign ? 'assign' : wantsLoadSend ? 'load' : wantsLocation ? 'location' : 'checkin';
+    let kind = wantsAssign ? 'assign' : wantsLoadSend ? 'load' : wantsLocation ? 'location' : wantsAsk ? 'ask' : 'checkin';
     let who = mentioned[0] ?? null;
     let load = null;
     if (kind === 'load' || kind === 'assign') {
@@ -482,6 +523,19 @@ Do it?`,
     if (!who.driver_user_id) return { reply: `${who.driver_name} has no app login, so I cannot message them.`, link: actLink };
     if (kind === 'checkin' && who.state === 'moving') {
       return { reply: `${label(who)} is moving right now (${Math.round((who.speed_mps ?? 0) * MPS_TO_MPH)} mph). No need to check.`, link: { to: '/company/live-tracking', so: 'Open Live Tracking', en: 'Open Live Tracking' } };
+    }
+    if (kind === 'ask') {
+      const question = extractQuestion(text, who);
+      const first = String(who.driver_name ?? '').split(' ')[0] || 'Hodan';
+      if (question.length < 2) return { reply: `What should I ask ${who.driver_name}? For example: "ask ${first} are you delivered".`, link: actLink };
+      if (/https?:\/\/|www\./i.test(question)) return { reply: 'Links cannot be sent to drivers from here.', link: null };
+      const askId = actions.propose(auth, 'ask', { driverId: who.driver_id, truckNumber: who.truck_number, question });
+      const askTo = who.driver_email ? ` (${maskEmail(who.driver_email)})` : '';
+      return {
+        reply: `I can email and notify **${who.driver_name}**${askTo} with your question:\n"${question}"\nThe driver can answer by replying to the email.\nSend it?`,
+        action: { id: askId, label: 'Send question', button: 'Send' },
+        link: null,
+      };
     }
     const minutes = who.ageMs == null ? null : who.ageMs / 60000;
     const data = { driverName: who.driver_name, company: auth.user.company_name, truckNumber: who.truck_number, minutes, load };
@@ -615,14 +669,14 @@ export async function answer({ db, auth, geocoder, actions, config }, message) {
 
   // "How do I ..." questions go to the help topics first; everything else tries the live data first.
   let tracked = null;
-  if (isCompany && !(how && topic)) tracked = await trackingAnswer({ db, auth, geocoder, actions, config }, tokens, norm, lang);
+  if (isCompany && !(how && topic)) tracked = await trackingAnswer({ db, auth, geocoder, actions, config, text }, tokens, norm, lang);
   if (tracked) return { ...tracked, link: localizeLink(tracked.link, lang), suggestions };
 
   if (topic) return { reply: topic[lang], link: localizeLink(topic.link, lang), suggestions };
   return {
     reply: lang === 'so'
       ? 'Ma fahmin si fiican. Isku day: "gaari 5 xagee yaal?", "immisa gaari ayaa socda?", ama "sidee darawal ugu daraa?".'
-      : 'I did not understand that. Try: "where is truck 5?", "how many trucks are moving?", or "how do I add a driver?".',
+      : 'I did not understand that. I can: show where a truck is ("where is truck 5?"), list moving or offline trucks, report on a period ("make a report"), ask a driver something ("ask Ali are you delivered"), assign or send a load ("assign load 1234 to Ali"), and explain how to use the dashboard ("how do I add a driver?").',
     suggestions,
   };
 }

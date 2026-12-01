@@ -43,6 +43,15 @@ export function buildMessage(kind, data) {
       text: `${hi}\n\n${company} has not seen your truck${data.truckNumber ? ` (${clean(data.truckNumber)})` : ''} move for ${idle}.\nIf you are driving, please open the TRUKOVA app and start your trip. If there is a problem, please contact dispatch.\n\nThank you.`,
     };
   }
+  if (kind === 'ask') {
+    const q = clean(data.question).slice(0, 200);
+    return {
+      subject: `Question from ${company}`,
+      pushTitle: `Question from ${company}`.slice(0, 60),
+      pushBody: q,
+      text: `${hi}\n\n${company}${data.senderName ? ` (${clean(data.senderName)})` : ''} asks you:\n\n"${q}"\n\nPlease answer by replying to this email, or call dispatch.\n\nThank you.`,
+    };
+  }
   const l = data.load;
   const route = [l.pickup_location, l.dropoff_location].filter(Boolean).map(clean).join(' → ');
   const line = (k, v) => (v ? `${k}: ${clean(v)}` : null);
@@ -134,7 +143,7 @@ export function createActions({ db, mailer, pusher }) {
         kind = 'load';
       }
 
-      const data = { driverName: driver.name, company: auth.user.company_name, truckNumber: p.payload.truckNumber, minutes: p.payload.minutes };
+      const data = { driverName: driver.name, company: auth.user.company_name, truckNumber: p.payload.truckNumber, minutes: p.payload.minutes, question: p.payload.question, senderName: auth.user.name };
       if (kind === 'load') {
         data.load = await loadDetails(db, auth.companyId, p.payload.loadId);
         if (!data.load) throw notFound('That load no longer exists.');
@@ -142,7 +151,8 @@ export function createActions({ db, mailer, pusher }) {
       const msg = buildMessage(kind, data);
 
       let emailSent = false;
-      if (driver.email) emailSent = (await mailer.send({ to: driver.email, subject: msg.subject, text: msg.text })).sent;
+      // A question can be answered by replying to the email: the reply goes to the person who asked.
+      if (driver.email) emailSent = (await mailer.send({ to: driver.email, subject: msg.subject, text: msg.text, replyTo: kind === 'ask' ? auth.user.email || undefined : undefined })).sent;
       const push = driver.user_id ? await pusher.send(db, driver.user_id, { title: msg.pushTitle, body: msg.pushBody, data: { type: assigned ? 'load' : 'message', kind, ...(assigned ? { loadId: p.payload.loadId, category: 'load' } : {}) } }) : { sent: 0 };
 
       recent.push(Date.now());

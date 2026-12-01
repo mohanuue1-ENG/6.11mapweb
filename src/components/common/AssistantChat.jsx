@@ -7,12 +7,29 @@ const KEY = 'assistant-chat';
 const MAX_KEPT = 30;
 
 // Only **bold** is understood; everything else is plain text (so nothing the server sends can become markup).
+const MAP_LINK = /(https:\/\/www\.google\.com\/maps\?q=-?[0-9.]+,-?[0-9.]+)/g;
+function Plain({ text }) {
+  // Only a Google Maps position link is made pressable; any other text stays plain text.
+  return (
+    <>
+      {String(text).split(MAP_LINK).map((p, i) =>
+        i % 2 === 1 ? (
+          <a key={i} href={p} target="_blank" rel="noopener noreferrer" className="underline text-brand-green break-all">
+            Open in Google Maps
+          </a>
+        ) : (
+          <React.Fragment key={i}>{p.replace(/Map: $/, '')}</React.Fragment>
+        ),
+      )}
+    </>
+  );
+}
 function Rich({ text }) {
   const parts = String(text).split(/(\*\*[^*]+\*\*)/g);
   return (
     <>
       {parts.map((p, i) =>
-        p.startsWith('**') && p.endsWith('**') ? <strong key={i}>{p.slice(2, -2)}</strong> : <React.Fragment key={i}>{p}</React.Fragment>,
+        p.startsWith('**') && p.endsWith('**') ? <strong key={i}>{p.slice(2, -2)}</strong> : <Plain key={i} text={p} />,
       )}
     </>
   );
